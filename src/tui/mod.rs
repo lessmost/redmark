@@ -3,6 +3,7 @@
 pub mod app;
 pub mod highlight;
 pub mod rows;
+pub mod termprobe;
 pub mod theme;
 pub mod view;
 
@@ -24,6 +25,9 @@ pub enum Msg {
 
 pub fn run(mut app: App, rx: mpsc::Receiver<Msg>) -> Result<()> {
     let mut terminal = ratatui::init();
+    if let Some(p) = termprobe::probe() {
+        app.set_terminal_theme(theme::Theme::from_terminal_palette(p));
+    }
     let res = event_loop(&mut terminal, &mut app, &rx);
     ratatui::restore();
     res

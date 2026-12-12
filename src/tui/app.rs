@@ -47,7 +47,7 @@ pub enum Overlay {
     },
     Theme {
         cursor: usize,
-        previous: &'static Theme,
+        previous: Theme,
     },
     Help,
     ConfirmDelete(u64),
@@ -123,7 +123,9 @@ pub struct App {
     pub hscroll: usize,
     /// Channel for background jobs; `None` runs them synchronously (tests).
     pub bg_tx: Option<std::sync::mpsc::Sender<crate::tui::Msg>>,
-    pub theme: &'static Theme,
+    pub theme: Theme,
+    /// Terminal theme (upgraded with probed RGB tints when the terminal replies).
+    pub terminal_theme: Theme,
     hl_counter: u64,
     /// Last drawn body height / width, for paging and layout defaults.
     pub viewport: (u16, u16),
@@ -139,7 +141,7 @@ impl App {
         rex: Option<RexCli>,
         agent_flag: Option<String>,
     ) -> Result<Self> {
-        let theme = theme::by_name(&cfg.theme).ok_or_else(|| {
+        let theme = *theme::by_name(&cfg.theme).ok_or_else(|| {
             anyhow::anyhow!(
                 "unknown theme `{}` (available: {})",
                 cfg.theme,
@@ -182,6 +184,7 @@ impl App {
             hscroll: 0,
             bg_tx: None,
             theme,
+            terminal_theme: theme::TERMINAL,
             hl_counter: 0,
             viewport: (40, 120),
         };
@@ -514,10 +517,14 @@ impl App {
         (hl, hl_gen)
     }
 
-    pub fn set_theme(&mut self, t: &'static Theme) {
-        if self.theme.name == t.name {
-            return;
+    pub fn set_terminal_theme(&mut self, t: Theme) {
+        self.terminal_theme = t;
+        if self.theme.name == "terminal" {
+            self.set_theme(t);
         }
+    }
+
+    pub fn set_theme(&mut self, t: Theme) {
         let syntax_changed = self.theme.syntax != t.syntax;
         self.theme = t;
         if syntax_changed
@@ -1536,12 +1543,22 @@ impl App {
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
                         *cursor = (*cursor + 1) % n;
-                        let t = &theme::ALL[*cursor];
+                        let idx = *cursor;
+                        let t = if idx == 0 {
+                            self.terminal_theme
+                        } else {
+                            theme::ALL[idx]
+                        };
                         self.set_theme(t);
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
                         *cursor = (*cursor + n - 1) % n;
-                        let t = &theme::ALL[*cursor];
+                        let idx = *cursor;
+                        let t = if idx == 0 {
+                            self.terminal_theme
+                        } else {
+                            theme::ALL[idx]
+                        };
                         self.set_theme(t);
                     }
                     _ => {}

@@ -33,7 +33,7 @@ impl RowMark {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    let t = app.theme;
+    let t = &app.theme;
     if t.bg != Color::Reset || t.fg != Color::Reset {
         f.render_widget(Block::default().style(t.base_style()), area);
     }
@@ -69,7 +69,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let t = app.theme;
+    let t = &app.theme;
     let mut spans = vec![
         Span::styled(
             " redmark ",
@@ -121,7 +121,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let t = app.theme;
+    let t = &app.theme;
     let total = app.session.files.len();
     let hidden = app.hidden_count();
     let mut left = vec![Span::styled(
@@ -208,7 +208,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
-    let t = app.theme;
+    let t = &app.theme;
     let rows = app.list_rows();
     let block = if full {
         Block::default().style(t.base_style())
@@ -325,7 +325,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
 }
 
 fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
-    let t = app.theme;
+    let t = &app.theme;
     let height = area.height as usize;
     let layout = app.effective_layout();
     let side_pref = app.side;
@@ -742,7 +742,7 @@ fn body_line(
 }
 
 fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
-    let t = app.theme;
+    let t = &app.theme;
     let anns = app.ordered_annotations();
     if anns.is_empty() {
         f.render_widget(
@@ -843,7 +843,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
-    let t = app.theme;
+    let t = &app.theme;
     let rex = app.rex_available();
     let filter_lines: Option<Vec<Line>> = match &app.overlay {
         Some(Overlay::Filter { cursor }) => {

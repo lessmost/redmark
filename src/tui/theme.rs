@@ -5,6 +5,8 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::tui::termprobe::{TerminalPalette, is_light, mix, readable, rgb};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyntaxMode {
     /// Map syntect output to ANSI 16 colors so it respects the terminal palette.
@@ -99,6 +101,66 @@ impl Theme {
             None => base,
         };
         s.add_modifier(self.cursor_modifier)
+    }
+
+    /// Build a `terminal` theme whose diff tints and UI surfaces are blended
+    /// directly from the terminal's own background and ANSI colors (inspired by
+    /// leaf's `Palette::from_theme`).
+    pub fn from_terminal_palette(p: TerminalPalette) -> Self {
+        let light = is_light(p.bg);
+        let ink = if light {
+            [0x1f, 0x23, 0x28]
+        } else {
+            [0xe6, 0xed, 0xf3]
+        };
+        let tint = |c, amt| rgb(mix(p.bg, c, amt));
+        let fg_slot = |c| rgb(readable(c, light));
+        let accent_fg = if is_light(p.accent) {
+            Color::Rgb(0x11, 0x11, 0x1b)
+        } else {
+            Color::Rgb(0xfd, 0xf6, 0xe3)
+        };
+        let draft_fg = if is_light(p.yellow) {
+            Color::Rgb(0x11, 0x11, 0x1b)
+        } else {
+            Color::Rgb(0xfd, 0xf6, 0xe3)
+        };
+        Theme {
+            name: "terminal",
+            description: "Adapted from your terminal's real palette (default)",
+            syntax: SyntaxMode::Ansi,
+            bg: Color::Reset,
+            fg: Color::Reset,
+            add_bg: Some(tint(p.green, 0.20)),
+            add_word_bg: Some(tint(p.green, 0.40)),
+            add_word_fg: None,
+            add_sign: fg_slot(p.green),
+            del_bg: Some(tint(p.red, 0.20)),
+            del_word_bg: Some(tint(p.red, 0.40)),
+            del_word_fg: None,
+            del_sign: fg_slot(p.red),
+            cursor_bg: Some(tint(p.blue, 0.16)),
+            cursor_modifier: Modifier::empty(),
+            select_bg: tint(p.blue, 0.30),
+            gutter: tint(ink, 0.48),
+            dim: tint(ink, 0.50),
+            accent: rgb(p.accent),
+            accent_fg,
+            body_bg: tint(ink, 0.08),
+            body_fg: Color::Reset,
+            status_bg: tint(ink, 0.18),
+            status_fg: Color::Reset,
+            badge_draft_bg: rgb(p.yellow),
+            badge_draft_fg: draft_fg,
+            added: fg_slot(p.green),
+            deleted: fg_slot(p.red),
+            modified: fg_slot(p.yellow),
+            renamed: fg_slot(p.magenta),
+            dir: fg_slot(p.blue),
+            info: fg_slot(p.cyan),
+            warn: fg_slot(p.yellow),
+            outdated: fg_slot(p.magenta),
+        }
     }
 }
 
@@ -435,5 +497,27 @@ mod tests {
         assert_eq!(rgb_to_ansi(220, 60, 60), Color::Red);
         assert_eq!(rgb_to_ansi(60, 200, 80), Color::Green);
         assert_eq!(rgb_to_ansi(80, 140, 240), Color::Blue);
+    }
+
+    #[test]
+    fn from_terminal_palette_mixes_diff_tints() {
+        let p = TerminalPalette {
+            bg: [0x1e, 0x1e, 0x2e],
+            red: [0xf3, 0x8b, 0xa8],
+            green: [0xa6, 0xe3, 0xa1],
+            yellow: [0xf9, 0xe2, 0xaf],
+            blue: [0x89, 0xb4, 0xfa],
+            magenta: [0xcb, 0xa6, 0xf7],
+            cyan: [0x89, 0xdc, 0xeb],
+            accent: [0xf5, 0xe0, 0xdc],
+        };
+        let t = Theme::from_terminal_palette(p);
+        assert_eq!(t.name, "terminal");
+        assert_eq!(t.bg, Color::Reset);
+        assert!(t.add_bg.is_some());
+        assert!(t.add_word_bg.is_some());
+        assert!(t.del_bg.is_some());
+        assert!(t.cursor_bg.is_some());
+        assert_eq!(t.cursor_modifier, Modifier::empty());
     }
 }
