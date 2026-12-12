@@ -19,9 +19,28 @@ A terminal UI for **reviewing code changes made by an AI coding agent**, annotat
 
 ## Installation
 
-### From GitHub Releases
+### Prebuilt Binary (macOS & Linux)
 
-Download a prebuilt archive for macOS (`aarch64` / `x86_64`) or Linux (`x86_64` / `aarch64`) from [Releases](https://github.com/lessmost/redmark/releases), extract `redmark`, and place it on your `PATH`.
+Install the latest release with one command (auto-detects OS/arch and verifies SHA-256 checksum):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lessmost/redmark/main/install.sh | sh
+```
+
+Optional environment variables:
+
+```bash
+# Install a specific version or custom directory (default: ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/lessmost/redmark/main/install.sh \
+  | REDMARK_VERSION=v0.1.0 REDMARK_INSTALL_DIR=/usr/local/bin sh
+```
+
+Or download manually from [GitHub Releases](https://github.com/lessmost/redmark/releases) (`aarch64`/`x86_64` for macOS and Linux):
+
+```bash
+tar -xzf redmark-v0.1.0-aarch64-apple-darwin.tar.gz
+mv redmark-v0.1.0-aarch64-apple-darwin/redmark ~/.local/bin/
+```
 
 ### From Source (Cargo)
 
