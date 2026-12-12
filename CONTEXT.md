@@ -3,7 +3,7 @@
 A TUI for humans to review code changes after an AI coding agent has finished its work, annotate them, and send the annotations back to the agent.
 
 - Binary / crate name: `redmark` (verified free on crates.io and Homebrew, 2026-12-12).
-- Stack: Rust + Ratatui, git via CLI subprocess — see [ADR 0001](docs/adr/0001-rust-ratatui-git-cli.md).
+- Stack: Rust + Ratatui, git via CLI subprocess — see [ADR 0001](docs/adr/0001-rust-ratatui-git-cli.md); one full-context diff per file — see [ADR 0004](docs/adr/0004-full-context-diff-per-file.md).
 
 ## Prior art
 - [leaf](https://github.com/DeepanshuMishraa/leaf), [t3code](https://github.com/pingdotgg/t3code) — diff review UX references.
@@ -136,7 +136,7 @@ A destination for Review Feedback:
 ### Rex
 [Superlogical Rex](https://www.superlogical.com/rex): terminal multiplexer (libghostty, server-client) built to host coding agents; scriptable via `rex` CLI. Verified surface (server build 2338):
 - `rex block ls [--json] [-A]` — list blocks.
-- `rex block call <block> <method>` — methods incl. `pwd`, `process`, `program_status`, `title`, `input`.
+- `rex block call -b <block> <method>` — JSON results; methods incl. `pwd` (`file://` URL), `process` (`foreground.name`, `foreground.cwd`), `program_status` (`records[].app`), `title`, `input`.
 - `rex send -b <block> [--submit] [TEXT|stdin]` — paste; `--submit` = paste + Enter atomically.
 - `$TERM_PROGRAM=rex`; `$REX_BLOCK` = the block redmark itself runs in.
 
@@ -145,7 +145,7 @@ Outside Rex (no `$TERM_PROGRAM=rex` or no `rex` on PATH): send keys are disabled
 ### Block / Agent Block
 A **Block** is a Rex pane. The **Agent Block** hosts the agent that produced the changes. Always targeted explicitly (never the focused block / `$REX_BLOCK`). Resolution:
 1. `--agent-block <id|label>`
-2. Auto-detect within the **current Rex session (all windows/tabs)**, excluding `$REX_BLOCK`: `pwd` inside the reviewed checkout **and** `process` is a known agent (configurable: claude, codex, gemini, …). One match → use; several → picker.
+2. Auto-detect within the **current Rex session (all windows/tabs)**, excluding `$REX_BLOCK`: cwd (`process.foreground.cwd`, falling back to `pwd`) inside the reviewed checkout **and** the foreground process name or `program_status` app is a known agent (configurable: claude, codex, gemini, agy, opencode, …). One match → use; several → picker.
 3. Otherwise picker over all session blocks (label, pwd, title).
 4. Remembered for the run.
 
@@ -172,14 +172,18 @@ Layered: built-in → `~/.config/redmark/config.toml` → `<repo>/.redmark.toml`
 |---|---|---|---|
 | `Enter` / `Esc` `q` | drill in / back | `a` / `A` | line / file annotation |
 | `]` / `[` | next / prev file | `V` | range selection |
-| `b` | sidebar | `e` `d` `r` | edit / delete / resolve |
-| `s` | inline ↔ side-by-side | `n` / `N` | next / prev annotation |
-| `F` | hunks ↔ full file | `z` | fold annotation bodies |
-| `h` / `l` | anchor side | `C` | Annotation List |
-| `w` | ignore whitespace | `y` / `Y` | copy current / all Draft |
-| `t` | toggle tests | `p` / `P` | send current / all Draft to agent |
-| `f` | filter panel | `Ctrl-P` | send & submit |
-| `R` | reload | | |
+| `}` / `{` | next / prev change | `e` `d` `r` | edit / delete / resolve |
+| `b` | sidebar | `n` / `N` | next / prev annotation |
+| `s` | inline ↔ side-by-side | `z` | fold annotation bodies |
+| `F` | hunks ↔ full file | `C` | Annotation List |
+| `h` / `l` | anchor side | `y` / `Y` | copy current / all Draft |
+| `w` | ignore whitespace | `p` / `P` | send current / all Draft to agent |
+| `t` | toggle tests | `Ctrl-P` | send all Draft & submit |
+| `f` | filter panel | `v` | toggle Viewed |
+| `T` | tree / flat File List | `R` | reload |
+| `?` | help | `Ctrl-C` | quit |
+
+Editing an annotation that was already Sent returns it to Draft (it needs re-sending).
 
 ## Open (decide during implementation)
 - Rename detection threshold (`-M` level) and display of rename + modify.

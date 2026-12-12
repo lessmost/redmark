@@ -385,10 +385,11 @@ impl App {
         self.refresh_viewed();
         self.recompute_outdated();
         self.changes_pending = false;
+        let changed = self.changed_since_load.len();
         match keep_path.and_then(|p| self.session.find(&p)) {
             Some(idx) if self.screen == Screen::FileDiff => {
                 self.open_file(idx);
-                if let (Some(v), Some(Some(loc))) = (self.view.as_mut(), keep_loc.map(Some)) {
+                if let (Some(v), Some(loc)) = (self.view.as_mut(), keep_loc) {
                     v.cursor = rows::find_location(&v.diff, &v.rows, &loc);
                 }
             }
@@ -401,10 +402,7 @@ impl App {
         }
         let n = self.list_rows().len();
         self.list_cursor = self.list_cursor.min(n.saturating_sub(1));
-        self.set_message(format!(
-            "reloaded ({} changed)",
-            self.changed_since_load.len()
-        ));
+        self.set_message(format!("reloaded ({changed} changed)"));
     }
 
     pub fn on_fs_change(&mut self) {

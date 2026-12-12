@@ -328,6 +328,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     crate::tui::app::ensure_visible(&mut v.scroll, v.cursor, height);
+    // Don't leave blank space below the last row.
+    v.scroll = v.scroll.min(v.rows.len().saturating_sub(height));
     let max_no = v
         .diff
         .lines
@@ -339,6 +341,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     let sel = v.selection.map(|s| (s.min(v.cursor), s.max(v.cursor)));
     let split = layout == Layout::Split && v.diff.has_side(Side::Old) && v.diff.has_side(Side::New);
     let path = app.session.files[v.file_idx].path.clone();
+    let marks = live_marks(&app.store, &app.outdated, &path);
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     for ri in v.scroll..(v.scroll + height).min(v.rows.len()) {
         let row = &v.rows[ri];
@@ -366,6 +369,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             Row::Body { ann, line } => body_line(
                 app_store_get(&app.store, *ann),
                 *line,
+                app.fold_bodies,
                 &app.outdated,
                 mark_bg,
                 area.width,
@@ -374,7 +378,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             Row::Line(i) => {
                 let l = &v.diff.lines[*i];
                 let mut spans = gutter_inline(l, numw, mark_bg);
-                spans.push(ann_marker(&app.store, &path, l));
+                spans.push(ann_marker(&marks, l));
                 spans.extend(code_spans(l, v.hl.colors.get(i), v.words.get(i)));
                 Line::from(spans)
             }
@@ -390,8 +394,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                         mark_bg.filter(|_| side_pref == Side::Old || in_sel),
                         &v.hl.colors,
                         &v.words,
-                        &app.store,
-                        &path,
+                        &marks,
                     );
                     spans.push(Span::styled("│", Style::default().fg(GUTTER)));
                     spans.extend(split_half(
@@ -403,8 +406,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                         mark_bg.filter(|_| side_pref == Side::New || in_sel),
                         &v.hl.colors,
                         &v.words,
-                        &app.store,
-                        &path,
+                        &marks,
                     ));
                     Line::from(spans)
                 } else {
@@ -412,7 +414,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     let i = o.or(*n).expect("pair has a side");
                     let l = &v.diff.lines[i];
                     let mut spans = gutter_inline(l, numw, mark_bg);
-                    spans.push(ann_marker(&app.store, &path, l));
+                    spans.push(ann_marker(&marks, l));
                     spans.extend(code_spans(l, v.hl.colors.get(&i), v.words.get(&i)));
                     Line::from(spans)
                 }
@@ -446,16 +448,33 @@ fn gutter_inline(l: &DiffLine, numw: usize, mark_bg: Option<Color>) -> Vec<Span<
     )]
 }
 
-fn ann_marker(store: &crate::annotation::Store, path: &str, l: &DiffLine) -> Span<'static> {
-    let hit = store.for_file(path).any(|a| match &a.anchor {
-        Anchor::Line {
-            side, start, end, ..
-        } => {
-            a.state != AnnState::Resolved
-                && l.line_no(*side).is_some_and(|n| n >= *start && n <= *end)
+/// Lines covered by live (unresolved, not outdated) annotations.
+fn live_marks(
+    store: &crate::annotation::Store,
+    outdated: &std::collections::HashSet<u64>,
+    path: &str,
+) -> std::collections::HashSet<(Side, u32)> {
+    let mut set = std::collections::HashSet::new();
+    for a in store.for_file(path) {
+        if a.state == AnnState::Resolved || outdated.contains(&a.id) {
+            continue;
         }
-        Anchor::File => false,
-    });
+        if let Anchor::Line {
+            side, start, end, ..
+        } = &a.anchor
+        {
+            for n in *start..=*end {
+                set.insert((*side, n));
+            }
+        }
+    }
+    set
+}
+
+fn ann_marker(marks: &std::collections::HashSet<(Side, u32)>, l: &DiffLine) -> Span<'static> {
+    let hit = [Side::Old, Side::New]
+        .iter()
+        .any(|s| l.line_no(*s).is_some_and(|n| marks.contains(&(*s, n))));
     if hit {
         Span::styled("●", Style::default().fg(Color::Yellow))
     } else {
@@ -529,8 +548,7 @@ fn split_half(
     mark_bg: Option<Color>,
     colors: &std::collections::HashMap<usize, LineColors>,
     words: &std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>,
-    store: &crate::annotation::Store,
-    path: &str,
+    marks: &std::collections::HashSet<(Side, u32)>,
 ) -> Vec<Span<'static>> {
     let gutter_style = Style::default()
         .fg(GUTTER)
@@ -548,7 +566,7 @@ fn split_half(
     let no = l.line_no(side).map(|n| n.to_string()).unwrap_or_default();
     let mut spans = vec![
         Span::styled(format!("{no:>numw$} "), gutter_style),
-        ann_marker(store, path, l),
+        ann_marker(marks, l),
     ];
     let body_w = width.saturating_sub(numw + 2);
     let code = code_spans(l, colors.get(&i), words.get(&i));
@@ -582,9 +600,11 @@ fn clip(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn body_line(
     a: Option<&crate::annotation::Annotation>,
     line: usize,
+    folded: bool,
     outdated: &std::collections::HashSet<u64>,
     mark_bg: Option<Color>,
     width: u16,
@@ -619,12 +639,13 @@ fn body_line(
             format!("  {}", feedback::location(a)),
             base.fg(DIM),
         ));
-        let first = a.body.lines().next().unwrap_or("");
-        // Folded: show a preview of the first line.
-        spans.push(Span::styled(
-            format!("  {first}"),
-            text_style.add_modifier(Modifier::ITALIC),
-        ));
+        if folded {
+            let first = a.body.lines().next().unwrap_or("");
+            spans.push(Span::styled(
+                format!("  {first}"),
+                text_style.add_modifier(Modifier::ITALIC),
+            ));
+        }
     } else {
         let text = a.body.lines().nth(line - 1).unwrap_or("");
         spans.push(Span::styled(format!("  {text}"), text_style));
@@ -690,11 +711,19 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
             Anchor::Line { start, end, .. } => format!("{start}-{end}"),
         };
         let dim = a.state == AnnState::Resolved || app.outdated.contains(&a.id);
-        let mut spans = vec![
+        let spans = vec![
             Span::raw(if sel { "  [x] " } else { "  [ ] " }),
             Span::styled(format!("#{:<4}", a.id), Style::default().fg(Color::Yellow)),
             Span::styled(state, Style::default().fg(color)),
             Span::styled(format!(" {loc:>9}  "), Style::default().fg(GUTTER)),
+            Span::styled(
+                if app.outdated.contains(&a.id) {
+                    "outdated  "
+                } else {
+                    ""
+                },
+                Style::default().fg(Color::Magenta),
+            ),
             Span::styled(
                 a.body.lines().next().unwrap_or("").to_string(),
                 if dim {
@@ -704,12 +733,6 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
                 },
             ),
         ];
-        if app.outdated.contains(&a.id) {
-            spans.push(Span::styled(
-                "  outdated",
-                Style::default().fg(Color::Magenta),
-            ));
-        }
         let mut line = Line::from(spans);
         if i == cursor {
             line = line.style(Style::default().bg(CURSOR_BG));
@@ -773,7 +796,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
     match app.overlay.as_mut() {
         None => {}
         Some(Overlay::Help) => {
-            let r = centered(area, 72, 34);
+            let r = centered(area, 76, HELP.len() as u16 + 3);
             f.render_widget(Clear, r);
             let mut text: Vec<Line> = HELP.iter().map(|l| Line::from(*l)).collect();
             if rex {
@@ -894,13 +917,9 @@ const HELP: &[&str] = &[
     "  n/N      next / prev annot.    z     fold annotation bodies",
     "  C        annotation list       v     toggle viewed",
     "  R        reload                Esc/q back",
-    "  y / Y    copy current / all Draft",
-    "  ?        help    ^c quit",
-    "",
-    "  Annotation list: space select · Enter jump · y/p use selection",
+    "  y / Y    copy current / all Draft   ?  help   ^c quit",
+    "  Annotation list (C): space select · Enter jump · y/p use selection",
 ];
 
-const HELP_REX: &[&str] = &[
-    "  p / P    send current / all Draft to agent (paste)",
-    "  ^p       send all Draft and submit",
-];
+const HELP_REX: &[&str] =
+    &["  p / P    send current / all Draft to agent (paste) · ^p send + submit"];
