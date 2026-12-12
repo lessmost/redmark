@@ -3,6 +3,7 @@
 pub mod app;
 pub mod highlight;
 pub mod rows;
+pub mod theme;
 pub mod view;
 
 use std::io::Write;

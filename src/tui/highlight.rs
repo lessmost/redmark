@@ -12,6 +12,7 @@ use syntect::parsing::SyntaxSet;
 
 use crate::model::{FileDiff, LineKind, Side};
 use crate::tui::rows::change_pairs;
+use crate::tui::theme::{SyntaxMode, rgb_to_ansi};
 
 pub const MAX_HIGHLIGHT_BYTES: usize = 1024 * 1024;
 const MAX_WORD_DIFF_LEN: usize = 500;
@@ -25,15 +26,22 @@ fn syntaxes() -> &'static SyntaxSet {
     S.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-fn theme() -> &'static Theme {
-    static T: OnceLock<Theme> = OnceLock::new();
-    T.get_or_init(|| {
-        let mut ts = ThemeSet::load_defaults();
-        ts.themes
-            .remove("base16-eighties.dark")
-            .or_else(|| ts.themes.into_values().next())
-            .expect("theme")
-    })
+fn themes() -> &'static ThemeSet {
+    static TS: OnceLock<ThemeSet> = OnceLock::new();
+    TS.get_or_init(ThemeSet::load_defaults)
+}
+
+fn syntect_theme(mode: SyntaxMode) -> &'static Theme {
+    let ts = themes();
+    let name = match mode {
+        SyntaxMode::Ansi => "base16-eighties.dark",
+        SyntaxMode::Syntect(n) => n,
+    };
+    ts.themes
+        .get(name)
+        .or_else(|| ts.themes.get("base16-eighties.dark"))
+        .or_else(|| ts.themes.values().next())
+        .expect("theme")
 }
 
 /// Per diff-line colors, computed over each side's full text.
@@ -42,7 +50,7 @@ pub struct Highlighted {
     pub colors: HashMap<usize, LineColors>,
 }
 
-pub fn highlight(path: &str, diff: &FileDiff) -> Highlighted {
+pub fn highlight(path: &str, diff: &FileDiff, mode: SyntaxMode) -> Highlighted {
     let mut out = Highlighted::default();
     let size: usize = diff.lines.iter().map(|l| l.text.len() + 1).sum();
     if size > MAX_HIGHLIGHT_BYTES || diff.binary || diff.too_large {
@@ -57,8 +65,9 @@ pub fn highlight(path: &str, diff: &FileDiff) -> Highlighted {
     else {
         return out;
     };
+    let st = syntect_theme(mode);
     for side in [Side::Old, Side::New] {
-        let mut h = HighlightLines::new(syntax, theme());
+        let mut h = HighlightLines::new(syntax, st);
         for (i, l) in diff.lines.iter().enumerate() {
             let on_side = match side {
                 Side::Old => l.kind != LineKind::Add,
@@ -81,7 +90,11 @@ pub fn highlight(path: &str, diff: &FileDiff) -> Highlighted {
                 let end = (pos + text.len()).min(l.text.len());
                 if end > pos {
                     let c = style.foreground;
-                    runs.push((pos..end, Color::Rgb(c.r, c.g, c.b)));
+                    let color = match mode {
+                        SyntaxMode::Ansi => rgb_to_ansi(c.r, c.g, c.b),
+                        SyntaxMode::Syntect(_) => Color::Rgb(c.r, c.g, c.b),
+                    };
+                    runs.push((pos..end, color));
                 }
                 pos += text.len();
             }
@@ -194,7 +207,9 @@ mod tests {
     #[test]
     fn highlights_rust() {
         let d = parse_patch(b"@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n");
-        let h = highlight("x.rs", &d);
+        let h = highlight("x.rs", &d, SyntaxMode::Ansi);
         assert!(!h.colors[&1].is_empty());
+        let h2 = highlight("x.rs", &d, SyntaxMode::Syntect("InspiredGitHub"));
+        assert!(!h2.colors[&1].is_empty());
     }
 }

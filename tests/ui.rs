@@ -262,3 +262,29 @@ fn cycle_target_switches_store_and_files() {
     assert!(app.session.label.starts_with("Working Changes"));
     assert!(app.store.path().ends_with("working.json"));
 }
+
+#[test]
+fn theme_picker_previews_applies_and_reverts() {
+    let (_d, mut app) = setup();
+    assert_eq!(app.theme.name, "terminal");
+    // Open picker with Ctrl-T.
+    ctrl(&mut app, 't');
+    let popup = render(&mut app, 100, 24);
+    assert!(popup.contains("theme"), "{popup}");
+    assert!(popup.contains("tokyo-night"), "{popup}");
+    // Move down → live preview switches to "dark".
+    key(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.theme.name, "dark");
+    // Esc reverts to "terminal".
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.theme.name, "terminal");
+    assert!(app.overlay.is_none());
+    // Open again, move to "light", Enter applies.
+    ctrl(&mut app, 't');
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.theme.name, "light");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.theme.name, "light");
+    assert!(app.overlay.is_none());
+}

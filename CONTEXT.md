@@ -162,7 +162,7 @@ Delivery pastes only by default; `Ctrl-P` / `rex.submit = true` also submits.
 ---
 
 ## 8. Configuration
-Layered: built-in → `~/.config/redmark/config.toml` → `<repo>/.redmark.toml` (committable). Covers File Category patterns & default-hidden, custom categories, agent process names, `rex.submit`, `auto_reload`, `feedback.template`.
+Layered: built-in → `~/.config/redmark/config.toml` → `<repo>/.redmark.toml` (committable). Covers `theme` (default `terminal`), File Category patterns & default-hidden, custom categories, agent process names, `rex.submit`, `auto_reload`, `feedback.template`.
 
 ---
 
@@ -182,7 +182,8 @@ Layered: built-in → `~/.config/redmark/config.toml` → `<repo>/.redmark.toml`
 | `f` | filter panel | `v` | toggle Viewed |
 | `T` | tree / flat File List | `R` | reload |
 | `m` | switch Review Target | `H` / `L` / `0` | horizontal scroll / reset |
-| `?` | help | `Ctrl-C` | quit |
+| `Ctrl-T` | theme picker | `?` | help |
+| `Ctrl-C` | quit | | |
 
 Editing an annotation that was already Sent returns it to Draft (it needs re-sending).
 

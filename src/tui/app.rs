@@ -17,6 +17,7 @@ use crate::session::Session;
 use crate::target::Right;
 use crate::tui::highlight::{self, Highlighted};
 use crate::tui::rows::{self, Anchorage, Layout, Row, RowOptions};
+use crate::tui::theme::{self, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -43,6 +44,10 @@ pub enum Overlay {
     },
     Filter {
         cursor: usize,
+    },
+    Theme {
+        cursor: usize,
+        previous: &'static Theme,
     },
     Help,
     ConfirmDelete(u64),
@@ -118,6 +123,7 @@ pub struct App {
     pub hscroll: usize,
     /// Channel for background jobs; `None` runs them synchronously (tests).
     pub bg_tx: Option<std::sync::mpsc::Sender<crate::tui::Msg>>,
+    pub theme: &'static Theme,
     hl_counter: u64,
     /// Last drawn body height / width, for paging and layout defaults.
     pub viewport: (u16, u16),
@@ -133,6 +139,13 @@ impl App {
         rex: Option<RexCli>,
         agent_flag: Option<String>,
     ) -> Result<Self> {
+        let theme = theme::by_name(&cfg.theme).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown theme `{}` (available: {})",
+                cfg.theme,
+                theme::names().join(", ")
+            )
+        })?;
         let categorizer = Categorizer::new(&cfg)?;
         let filter = FileFilter::from_config(&cfg);
         let mut app = Self {
@@ -168,6 +181,7 @@ impl App {
             file_cats: Vec::new(),
             hscroll: 0,
             bg_tx: None,
+            theme,
             hl_counter: 0,
             viewport: (40, 120),
         };
@@ -482,6 +496,44 @@ impl App {
         self.set_message(format!("reloaded ({changed} changed)"));
     }
 
+    fn start_highlight(&mut self, path: &str, diff: &FileDiff) -> (Highlighted, u64) {
+        self.hl_counter += 1;
+        let hl_gen = self.hl_counter;
+        let mode = self.theme.syntax;
+        let hl = match &self.bg_tx {
+            Some(tx) => {
+                let (tx, p, d) = (tx.clone(), path.to_string(), diff.clone());
+                std::thread::spawn(move || {
+                    let hl = highlight::highlight(&p, &d, mode);
+                    let _ = tx.send(crate::tui::Msg::Highlighted(hl_gen, hl));
+                });
+                Highlighted::default()
+            }
+            None => highlight::highlight(path, diff, mode),
+        };
+        (hl, hl_gen)
+    }
+
+    pub fn set_theme(&mut self, t: &'static Theme) {
+        if self.theme.name == t.name {
+            return;
+        }
+        let syntax_changed = self.theme.syntax != t.syntax;
+        self.theme = t;
+        if syntax_changed
+            && let Some((path, diff)) = self
+                .view
+                .as_ref()
+                .map(|v| (self.session.files[v.file_idx].path.clone(), v.diff.clone()))
+        {
+            let (hl, hl_gen) = self.start_highlight(&path, &diff);
+            if let Some(v) = self.view.as_mut() {
+                v.hl = hl;
+                v.hl_gen = hl_gen;
+            }
+        }
+    }
+
     pub fn on_highlighted(&mut self, gen_id: u64, hl: Highlighted) {
         if let Some(v) = self.view.as_mut()
             && v.hl_gen == gen_id
@@ -508,19 +560,7 @@ impl App {
             }
         };
         let words = highlight::word_diff(&diff);
-        self.hl_counter += 1;
-        let hl_gen = self.hl_counter;
-        let hl = match &self.bg_tx {
-            Some(tx) => {
-                let (tx, p, d) = (tx.clone(), path.clone(), diff.clone());
-                std::thread::spawn(move || {
-                    let hl = highlight::highlight(&p, &d);
-                    let _ = tx.send(crate::tui::Msg::Highlighted(hl_gen, hl));
-                });
-                Highlighted::default()
-            }
-            None => highlight::highlight(&path, &diff),
-        };
+        let (hl, hl_gen) = self.start_highlight(&path, &diff);
         self.hscroll = 0;
         // Update outdated flags for this file's annotations.
         for a in self.store.for_file(&path) {
@@ -612,7 +652,18 @@ impl App {
                 self.overlay = Some(Overlay::Filter { cursor: 0 });
                 return None;
             }
-            KeyCode::Char('t') => {
+            KeyCode::Char('t') if ctrl => {
+                let cursor = theme::ALL
+                    .iter()
+                    .position(|t| t.name == self.theme.name)
+                    .unwrap_or(0);
+                self.overlay = Some(Overlay::Theme {
+                    cursor,
+                    previous: self.theme,
+                });
+                return None;
+            }
+            KeyCode::Char('t') if !ctrl => {
                 self.filter.toggle("test");
                 let shown = !self.filter.hidden.contains("test");
                 self.set_message(if shown {
@@ -1466,6 +1517,32 @@ impl App {
                             self.filter.hide_viewed = !self.filter.hide_viewed;
                         }
                         self.clamp_list();
+                    }
+                    _ => {}
+                }
+            }
+            Overlay::Theme { cursor, previous } => {
+                let prev = *previous;
+                let n = theme::ALL.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.overlay = None;
+                        self.set_theme(prev);
+                    }
+                    KeyCode::Enter => {
+                        let name = self.theme.name;
+                        self.overlay = None;
+                        self.set_message(format!("theme: {name}"));
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        *cursor = (*cursor + 1) % n;
+                        let t = &theme::ALL[*cursor];
+                        self.set_theme(t);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        *cursor = (*cursor + n - 1) % n;
+                        let t = &theme::ALL[*cursor];
+                        self.set_theme(t);
                     }
                     _ => {}
                 }

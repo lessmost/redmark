@@ -15,7 +15,7 @@ redmark
 | Working tree is dirty | **Working Changes**: `HEAD` vs working tree, incl. untracked files |
 | Clean tree on a feature branch | **Branch Changes**: `merge-base(main, HEAD)` vs `HEAD` |
 
-Options: `--target working|branch`, `--base <ref>`, `-u/--include-uncommitted`, `--worktree <path|branch>`, `-C <dir>`.
+Options: `--target working|branch`, `--base <ref>`, `-u/--include-uncommitted`, `--worktree <path|branch>`, `--theme <name>`, `-C <dir>`.
 
 ## Workflow
 
@@ -34,6 +34,7 @@ Press `?` in the app for all keys.
 `~/.config/redmark/config.toml`, overridden by `<repo>/.redmark.toml`:
 
 ```toml
+theme = "terminal"                          # default; or dark, light, tokyo-night, gruvbox-dark, solarized-dark, solarized-light
 auto_reload = false
 agents = ["claude", "codex", "gemini"]      # process names treated as agents in Rex
 

@@ -41,6 +41,9 @@ struct Cli {
     /// Print Draft annotations as Review Feedback to stdout and exit (no TUI).
     #[arg(long)]
     print_feedback: bool,
+    /// Color theme (default: terminal; e.g. dark, light, tokyo-night, gruvbox-dark, solarized-dark, solarized-light).
+    #[arg(long)]
+    theme: Option<String>,
     /// Repository directory (default: current directory).
     #[arg(long, short = 'C')]
     dir: Option<PathBuf>,
@@ -63,7 +66,10 @@ fn main() -> Result<()> {
         TargetArg::Branch => TargetKind::Branch,
     });
     let target = choose_target(&git, kind, cli.base.as_deref(), cli.include_uncommitted)?;
-    let cfg = Config::load(&git.root)?;
+    let mut cfg = Config::load(&git.root)?;
+    if let Some(t) = &cli.theme {
+        cfg.theme = t.clone();
+    }
     let store = Store::load(Store::file_path(&git.git_dir()?, &target.key()))?;
 
     if cli.print_feedback {

@@ -12,20 +12,31 @@ use crate::model::{DiffLine, LineKind, Side};
 use crate::tui::app::{App, ListRow, Overlay, Screen};
 use crate::tui::highlight::LineColors;
 use crate::tui::rows::{Layout, Row};
+use crate::tui::theme::{self, Theme};
 
-const ADD_BG: Color = Color::Rgb(0x1d, 0x36, 0x27);
-const ADD_WORD_BG: Color = Color::Rgb(0x2c, 0x63, 0x40);
-const DEL_BG: Color = Color::Rgb(0x3f, 0x1e, 0x22);
-const DEL_WORD_BG: Color = Color::Rgb(0x7f, 0x2d, 0x36);
-const CURSOR_BG: Color = Color::Rgb(0x3b, 0x3f, 0x51);
-const SELECT_BG: Color = Color::Rgb(0x2d, 0x3f, 0x6b);
-const GUTTER: Color = Color::Rgb(0x6c, 0x70, 0x86);
-const ACCENT: Color = Color::Rgb(0xe0, 0x5d, 0x5d);
-const DIM: Color = Color::Rgb(0x80, 0x80, 0x80);
-const BODY_BG: Color = Color::Rgb(0x26, 0x28, 0x33);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowMark {
+    None,
+    Cursor,
+    Selected,
+}
+
+impl RowMark {
+    fn style(self, t: &Theme, base: Style) -> Style {
+        match self {
+            RowMark::None => base,
+            RowMark::Cursor => t.cursor_style(base),
+            RowMark::Selected => base.bg(t.select_bg),
+        }
+    }
+}
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    let t = app.theme;
+    if t.bg != Color::Reset || t.fg != Color::Reset {
+        f.render_widget(Block::default().style(t.base_style()), area);
+    }
     let chunks = RLayout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -58,54 +69,59 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let t = app.theme;
     let mut spans = vec![
         Span::styled(
             " redmark ",
             Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
+                .fg(t.accent_fg)
+                .bg(t.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
         Span::styled(
             app.session.label.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
+            Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
         ),
     ];
     if app.screen == Screen::FileDiff
         && let Some(v) = &app.view
     {
         let file = &app.session.files[v.file_idx];
-        spans.push(Span::styled("  │  ", Style::default().fg(GUTTER)));
+        spans.push(Span::styled("  │  ", Style::default().fg(t.gutter)));
         if let Some(old) = &file.old_path {
-            spans.push(Span::styled(format!("{old} → "), Style::default().fg(DIM)));
+            spans.push(Span::styled(
+                format!("{old} → "),
+                Style::default().fg(t.dim),
+            ));
         }
-        spans.push(Span::raw(file.path.clone()));
+        spans.push(Span::styled(file.path.clone(), Style::default().fg(t.fg)));
         spans.push(Span::styled(
             format!("  +{}", file.added),
-            Style::default().fg(Color::Green),
+            Style::default().fg(t.added),
         ));
         spans.push(Span::styled(
             format!(" -{}", file.removed),
-            Style::default().fg(Color::Red),
+            Style::default().fg(t.deleted),
         ));
         if app.is_viewed(&file.path) {
-            spans.push(Span::styled(
-                "  ✓ viewed",
-                Style::default().fg(Color::Green),
-            ));
+            spans.push(Span::styled("  ✓ viewed", Style::default().fg(t.added)));
         }
     }
     if app.screen == Screen::AnnotationList {
         spans.push(Span::styled(
             "  │  Annotations",
-            Style::default().fg(GUTTER),
+            Style::default().fg(t.gutter),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(t.base_style()),
+        area,
+    );
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let t = app.theme;
     let total = app.session.files.len();
     let hidden = app.hidden_count();
     let mut left = vec![Span::styled(
@@ -118,13 +134,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 String::new()
             }
         ),
-        Style::default().fg(Color::Black).bg(GUTTER),
+        Style::default().fg(t.status_fg).bg(t.status_bg),
     )];
     let drafts = app.draft_ids().len();
     if drafts > 0 {
         left.push(Span::styled(
             format!(" {drafts} draft "),
-            Style::default().fg(Color::Black).bg(Color::Yellow),
+            Style::default().fg(t.badge_draft_fg).bg(t.badge_draft_bg),
         ));
     }
     if app.screen == Screen::FileDiff {
@@ -151,11 +167,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 ""
             }
         );
-        left.push(Span::styled(mode, Style::default().fg(GUTTER)));
+        left.push(Span::styled(mode, Style::default().fg(t.gutter)));
         if app.view.as_ref().is_some_and(|v| v.selection.is_some()) {
             left.push(Span::styled(
                 " VISUAL ",
-                Style::default().fg(Color::Black).bg(Color::Cyan),
+                Style::default().fg(t.accent_fg).bg(t.info),
             ));
         }
     }
@@ -167,40 +183,40 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         };
         left.push(Span::styled(
             format!(" → {name} "),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(t.info),
         ));
     }
     if app.changes_pending {
         left.push(Span::styled(
             " ● changes detected — R to reload ",
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(t.warn),
         ));
     }
     if let Some(m) = app.current_message() {
         left.push(Span::raw(" "));
         left.push(Span::styled(
             m.to_string(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
         ));
     }
-    let help = Span::styled(" ? help ", Style::default().fg(GUTTER));
+    let help = Span::styled(" ? help ", Style::default().fg(t.gutter));
     let used: usize = left.iter().map(|s| s.width()).sum();
     let pad = (area.width as usize).saturating_sub(used + help.width());
     left.push(Span::raw(" ".repeat(pad)));
     left.push(help);
-    f.render_widget(Paragraph::new(Line::from(left)), area);
+    f.render_widget(Paragraph::new(Line::from(left)).style(t.base_style()), area);
 }
 
 fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
+    let t = app.theme;
     let rows = app.list_rows();
     let block = if full {
-        Block::default()
+        Block::default().style(t.base_style())
     } else {
         Block::default()
             .borders(Borders::RIGHT)
-            .border_style(Style::default().fg(GUTTER))
+            .border_style(Style::default().fg(t.gutter))
+            .style(t.base_style())
     };
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -210,7 +226,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
         } else {
             "All files are hidden by the filter (f to change)".into()
         };
-        f.render_widget(Paragraph::new(msg).style(Style::default().fg(DIM)), inner);
+        f.render_widget(Paragraph::new(msg).style(t.base_style().fg(t.dim)), inner);
         return;
     }
     let height = inner.height as usize;
@@ -230,16 +246,16 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
         let line = match row {
             ListRow::Dir(name, depth) => Line::from(Span::styled(
                 format!("{}{}/", "  ".repeat(*depth), name),
-                Style::default().fg(Color::Blue),
+                Style::default().fg(t.dir),
             )),
             ListRow::File(i, depth) => {
                 let fc = &app.session.files[*i];
                 let viewed = app.is_viewed(&fc.path);
                 let status_color = match fc.status.letter() {
-                    'A' => Color::Green,
-                    'D' => Color::Red,
-                    'R' => Color::Magenta,
-                    _ => Color::Yellow,
+                    'A' => t.added,
+                    'D' => t.deleted,
+                    'R' => t.renamed,
+                    _ => t.modified,
                 };
                 let name = if app.tree {
                     fc.path.rsplit('/').next().unwrap_or(&fc.path).to_string()
@@ -250,7 +266,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
                     Span::raw("  ".repeat(*depth)),
                     Span::styled(
                         if viewed { "✓ " } else { "  " },
-                        Style::default().fg(Color::Green),
+                        Style::default().fg(t.added),
                     ),
                     Span::styled(
                         format!("{} ", fc.status.letter()),
@@ -259,56 +275,57 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
                     Span::styled(
                         name,
                         if viewed {
-                            Style::default().fg(DIM)
+                            Style::default().fg(t.dim)
                         } else {
-                            Style::default()
+                            Style::default().fg(t.fg)
                         },
                     ),
                 ];
                 if full {
                     if let Some(old) = &fc.old_path {
-                        spans.push(Span::styled(format!(" ← {old}"), Style::default().fg(DIM)));
+                        spans.push(Span::styled(
+                            format!(" ← {old}"),
+                            Style::default().fg(t.dim),
+                        ));
                     }
                     if fc.binary {
-                        spans.push(Span::styled("  binary", Style::default().fg(DIM)));
+                        spans.push(Span::styled("  binary", Style::default().fg(t.dim)));
                     } else {
                         spans.push(Span::styled(
                             format!("  +{}", fc.added),
-                            Style::default().fg(Color::Green),
+                            Style::default().fg(t.added),
                         ));
                         spans.push(Span::styled(
                             format!(" -{}", fc.removed),
-                            Style::default().fg(Color::Red),
+                            Style::default().fg(t.deleted),
                         ));
                     }
                     if let Some(c) = app.file_cats.get(*i).and_then(|c| c.as_deref()) {
-                        spans.push(Span::styled(format!("  [{c}]"), Style::default().fg(DIM)));
+                        spans.push(Span::styled(format!("  [{c}]"), Style::default().fg(t.dim)));
                     }
                 }
                 let n = app.annotation_count(&fc.path);
                 if n > 0 {
-                    spans.push(Span::styled(
-                        format!("  ●{n}"),
-                        Style::default().fg(Color::Yellow),
-                    ));
+                    spans.push(Span::styled(format!("  ●{n}"), Style::default().fg(t.warn)));
                 }
                 if app.changed_since_load.contains(&fc.path) {
-                    spans.push(Span::styled(" •", Style::default().fg(Color::Cyan)));
+                    spans.push(Span::styled(" •", Style::default().fg(t.info)));
                 }
                 Line::from(spans)
             }
         };
         let line = if selected {
-            line.style(Style::default().bg(CURSOR_BG))
+            line.style(t.cursor_style(Style::default()))
         } else {
             line
         };
         lines.push(line);
     }
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(t.base_style()), inner);
 }
 
 fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
     let height = area.height as usize;
     let layout = app.effective_layout();
     let side_pref = app.side;
@@ -321,7 +338,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             "File too large to display".into()
         };
-        f.render_widget(Paragraph::new(msg).style(Style::default().fg(DIM)), area);
+        f.render_widget(Paragraph::new(msg).style(t.base_style().fg(t.dim)), area);
         return;
     }
     if v.rows.is_empty() {
@@ -330,7 +347,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             ""
         };
-        f.render_widget(Paragraph::new(msg).style(Style::default().fg(DIM)), area);
+        f.render_widget(Paragraph::new(msg).style(t.base_style().fg(t.dim)), area);
         return;
     }
     crate::tui::app::ensure_visible(&mut v.scroll, v.cursor, height);
@@ -353,12 +370,12 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         let row = &v.rows[ri];
         let is_cursor = ri == v.cursor;
         let in_sel = sel.is_some_and(|(a, b)| ri >= a && ri <= b);
-        let mark_bg = if is_cursor {
-            Some(CURSOR_BG)
+        let mark = if is_cursor {
+            RowMark::Cursor
         } else if in_sel {
-            Some(SELECT_BG)
+            RowMark::Selected
         } else {
-            None
+            RowMark::None
         };
         let line = match row {
             Row::Gap(r) => Line::from(vec![Span::styled(
@@ -368,25 +385,24 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     r.len(),
                     w = numw * 2 + 1
                 ),
-                Style::default()
-                    .fg(GUTTER)
-                    .bg(mark_bg.unwrap_or(Color::Reset)),
+                mark.style(t, Style::default().fg(t.gutter)),
             )]),
             Row::Body { ann, line } => body_line(
+                t,
                 app_store_get(&app.store, *ann),
                 *line,
                 app.fold_bodies,
                 &app.outdated,
-                mark_bg,
+                mark,
                 area.width,
                 numw,
             ),
             Row::Line(i) => {
                 let l = &v.diff.lines[*i];
-                let mut spans = gutter_inline(l, numw, mark_bg);
-                spans.push(ann_marker(&marks, l));
+                let mut spans = gutter_inline(t, l, numw, mark);
+                spans.push(ann_marker(t, &marks, l));
                 spans.extend(skip_cols(
-                    code_spans(l, v.hl.colors.get(i), v.words.get(i)),
+                    code_spans(t, l, v.hl.colors.get(i), v.words.get(i)),
                     hs,
                 ));
                 Line::from(spans)
@@ -394,26 +410,38 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             Row::Pair(o, n) => {
                 if split {
                     let half = (area.width as usize).saturating_sub(1) / 2;
+                    let left_mark = if side_pref == Side::Old || in_sel {
+                        mark
+                    } else {
+                        RowMark::None
+                    };
+                    let right_mark = if side_pref == Side::New || in_sel {
+                        mark
+                    } else {
+                        RowMark::None
+                    };
                     let mut spans = split_half(
+                        t,
                         &v.diff.lines,
                         *o,
                         Side::Old,
                         numw,
                         half,
-                        mark_bg.filter(|_| side_pref == Side::Old || in_sel),
+                        left_mark,
                         &v.hl.colors,
                         &v.words,
                         hs,
                         &marks,
                     );
-                    spans.push(Span::styled("│", Style::default().fg(GUTTER)));
+                    spans.push(Span::styled("│", Style::default().fg(t.gutter)));
                     spans.extend(split_half(
+                        t,
                         &v.diff.lines,
                         *n,
                         Side::New,
                         numw,
                         half,
-                        mark_bg.filter(|_| side_pref == Side::New || in_sel),
+                        right_mark,
                         &v.hl.colors,
                         &v.words,
                         hs,
@@ -424,10 +452,10 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     // One side empty: single column.
                     let i = o.or(*n).expect("pair has a side");
                     let l = &v.diff.lines[i];
-                    let mut spans = gutter_inline(l, numw, mark_bg);
-                    spans.push(ann_marker(&marks, l));
+                    let mut spans = gutter_inline(t, l, numw, mark);
+                    spans.push(ann_marker(t, &marks, l));
                     spans.extend(skip_cols(
-                        code_spans(l, v.hl.colors.get(&i), v.words.get(&i)),
+                        code_spans(t, l, v.hl.colors.get(&i), v.words.get(&i)),
                         hs,
                     ));
                     Line::from(spans)
@@ -436,7 +464,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         };
         lines.push(line);
     }
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(Paragraph::new(lines).style(t.base_style()), area);
 }
 
 fn app_store_get(
@@ -446,20 +474,22 @@ fn app_store_get(
     store.get(id)
 }
 
-fn gutter_inline(l: &DiffLine, numw: usize, mark_bg: Option<Color>) -> Vec<Span<'static>> {
+fn gutter_inline(t: &Theme, l: &DiffLine, numw: usize, mark: RowMark) -> Vec<Span<'static>> {
     let n = |x: Option<u32>| x.map(|v| v.to_string()).unwrap_or_default();
-    let sign = match l.kind {
-        LineKind::Add => "+",
-        LineKind::Del => "-",
-        LineKind::Context => " ",
+    let (sign, sign_fg) = match l.kind {
+        LineKind::Add => ("+", t.add_sign),
+        LineKind::Del => ("-", t.del_sign),
+        LineKind::Context => (" ", t.gutter),
     };
-    let style = Style::default()
-        .fg(GUTTER)
-        .bg(mark_bg.unwrap_or(Color::Reset));
-    vec![Span::styled(
-        format!("{:>numw$} {:>numw$} {sign}", n(l.old_no), n(l.new_no)),
-        style,
-    )]
+    let num_style = mark.style(t, Style::default().fg(t.gutter));
+    let sign_style = mark.style(t, Style::default().fg(sign_fg));
+    vec![
+        Span::styled(
+            format!("{:>numw$} {:>numw$} ", n(l.old_no), n(l.new_no)),
+            num_style,
+        ),
+        Span::styled(sign, sign_style),
+    ]
 }
 
 /// Lines covered by live (unresolved, not outdated) annotations.
@@ -485,26 +515,31 @@ fn live_marks(
     set
 }
 
-fn ann_marker(marks: &std::collections::HashSet<(Side, u32)>, l: &DiffLine) -> Span<'static> {
+fn ann_marker(
+    t: &Theme,
+    marks: &std::collections::HashSet<(Side, u32)>,
+    l: &DiffLine,
+) -> Span<'static> {
     let hit = [Side::Old, Side::New]
         .iter()
         .any(|s| l.line_no(*s).is_some_and(|n| marks.contains(&(*s, n))));
     if hit {
-        Span::styled("●", Style::default().fg(Color::Yellow))
+        Span::styled("●", Style::default().fg(t.warn))
     } else {
         Span::raw(" ")
     }
 }
 
 fn code_spans(
+    t: &Theme,
     l: &DiffLine,
     colors: Option<&LineColors>,
     words: Option<&Vec<std::ops::Range<usize>>>,
 ) -> Vec<Span<'static>> {
-    let (bg, word_bg) = match l.kind {
-        LineKind::Add => (Some(ADD_BG), ADD_WORD_BG),
-        LineKind::Del => (Some(DEL_BG), DEL_WORD_BG),
-        LineKind::Context => (None, Color::Reset),
+    let (bg, word_style) = match l.kind {
+        LineKind::Add => (t.add_bg, Some(t.add_word_style())),
+        LineKind::Del => (t.del_bg, Some(t.del_word_style())),
+        LineKind::Context => (None, None),
     };
     let text = &l.text;
     // Collect boundaries from color runs and word ranges.
@@ -536,12 +571,11 @@ fn code_spans(
                 .map(|(_, c)| *c)
         });
         let in_word = words.is_some_and(|ws| ws.iter().any(|r| r.start <= a && a < r.end));
-        let mut style = Style::default();
-        if let Some(fg) = fg {
-            style = style.fg(fg);
-        }
-        if let Some(bg) = bg {
-            style = style.bg(if in_word { word_bg } else { bg });
+        let mut style = Style::default().fg(fg.unwrap_or(t.fg));
+        if in_word && let Some(ws) = word_style {
+            style = style.patch(ws);
+        } else if let Some(bg) = bg {
+            style = style.bg(bg);
         }
         spans.push(Span::styled(text[a..b].replace('\t', "    "), style));
     }
@@ -554,37 +588,42 @@ fn code_spans(
 
 #[allow(clippy::too_many_arguments)]
 fn split_half(
+    t: &Theme,
     lines: &[DiffLine],
     idx: Option<usize>,
     side: Side,
     numw: usize,
     width: usize,
-    mark_bg: Option<Color>,
+    mark: RowMark,
     colors: &std::collections::HashMap<usize, LineColors>,
     words: &std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>,
     hs: usize,
     marks: &std::collections::HashSet<(Side, u32)>,
 ) -> Vec<Span<'static>> {
-    let gutter_style = Style::default()
-        .fg(GUTTER)
-        .bg(mark_bg.unwrap_or(Color::Reset));
     let Some(i) = idx else {
+        let gutter_style = mark.style(t, Style::default().fg(t.gutter));
         return vec![
             Span::styled(format!("{:>numw$}  ", ""), gutter_style),
             Span::styled(
                 " ".repeat(width.saturating_sub(numw + 2)),
-                Style::default().fg(GUTTER),
+                Style::default().fg(t.gutter),
             ),
         ];
     };
     let l = &lines[i];
+    let num_fg = match l.kind {
+        LineKind::Add => t.add_sign,
+        LineKind::Del => t.del_sign,
+        LineKind::Context => t.gutter,
+    };
+    let gutter_style = mark.style(t, Style::default().fg(num_fg));
     let no = l.line_no(side).map(|n| n.to_string()).unwrap_or_default();
     let mut spans = vec![
         Span::styled(format!("{no:>numw$} "), gutter_style),
-        ann_marker(marks, l),
+        ann_marker(t, marks, l),
     ];
     let body_w = width.saturating_sub(numw + 2);
-    let code = skip_cols(code_spans(l, colors.get(&i), words.get(&i)), hs);
+    let code = skip_cols(code_spans(t, l, colors.get(&i), words.get(&i)), hs);
     spans.extend(clip(code, body_w));
     spans
 }
@@ -645,11 +684,12 @@ fn clip(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
 
 #[allow(clippy::too_many_arguments)]
 fn body_line(
+    t: &Theme,
     a: Option<&crate::annotation::Annotation>,
     line: usize,
     folded: bool,
     outdated: &std::collections::HashSet<u64>,
-    mark_bg: Option<Color>,
+    mark: RowMark,
     width: u16,
     numw: usize,
 ) -> Line<'static> {
@@ -657,30 +697,30 @@ fn body_line(
     let pad = " ".repeat(numw * 2 + 2);
     let resolved = a.state == AnnState::Resolved;
     let is_out = outdated.contains(&a.id);
-    let base = Style::default().bg(mark_bg.unwrap_or(BODY_BG));
+    let base = mark.style(t, Style::default().bg(t.body_bg));
     let text_style = if resolved || is_out {
-        base.fg(DIM)
+        base.fg(t.dim)
     } else {
-        base.fg(Color::White)
+        base.fg(t.body_fg)
     };
     let mut spans = vec![Span::styled(pad, base)];
     if line == 0 {
         let (state, color) = match a.state {
-            AnnState::Draft => ("draft", Color::Yellow),
-            AnnState::Sent => ("sent", Color::Cyan),
-            AnnState::Resolved => ("resolved ✓", Color::Green),
+            AnnState::Draft => ("draft", t.warn),
+            AnnState::Sent => ("sent", t.info),
+            AnnState::Resolved => ("resolved ✓", t.added),
         };
         spans.push(Span::styled(
             format!("● #{} ", a.id),
-            base.fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            base.fg(t.warn).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(state.to_string(), base.fg(color)));
         if is_out {
-            spans.push(Span::styled(" · outdated", base.fg(Color::Magenta)));
+            spans.push(Span::styled(" · outdated", base.fg(t.outdated)));
         }
         spans.push(Span::styled(
             format!("  {}", feedback::location(a)),
-            base.fg(DIM),
+            base.fg(t.dim),
         ));
         if folded {
             let first = a.body.lines().next().unwrap_or("");
@@ -702,13 +742,14 @@ fn body_line(
 }
 
 fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
     let anns = app.ordered_annotations();
     if anns.is_empty() {
         f.render_widget(
             Paragraph::new(
                 "No annotations yet. In a file diff press a (line), V…a (range) or A (file).",
             )
-            .style(Style::default().fg(DIM)),
+            .style(t.base_style().fg(t.dim)),
             area,
         );
         return;
@@ -721,9 +762,7 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
         if a.path != last_path {
             lines.push(Line::from(Span::styled(
                 a.path.clone(),
-                Style::default()
-                    .fg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(t.dir).add_modifier(Modifier::BOLD),
             )));
             last_path = &a.path;
         }
@@ -732,9 +771,9 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let sel = app.ann_selected.contains(&a.id);
         let (state, color) = match a.state {
-            AnnState::Draft => ("draft   ", Color::Yellow),
-            AnnState::Sent => ("sent    ", Color::Cyan),
-            AnnState::Resolved => ("resolved", Color::Green),
+            AnnState::Draft => ("draft   ", t.warn),
+            AnnState::Sent => ("sent    ", t.info),
+            AnnState::Resolved => ("resolved", t.added),
         };
         let loc = match &a.anchor {
             Anchor::File => "(file)".to_string(),
@@ -756,29 +795,29 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
         let dim = a.state == AnnState::Resolved || app.outdated.contains(&a.id);
         let spans = vec![
             Span::raw(if sel { "  [x] " } else { "  [ ] " }),
-            Span::styled(format!("#{:<4}", a.id), Style::default().fg(Color::Yellow)),
+            Span::styled(format!("#{:<4}", a.id), Style::default().fg(t.warn)),
             Span::styled(state, Style::default().fg(color)),
-            Span::styled(format!(" {loc:>9}  "), Style::default().fg(GUTTER)),
+            Span::styled(format!(" {loc:>9}  "), Style::default().fg(t.gutter)),
             Span::styled(
                 if app.outdated.contains(&a.id) {
                     "outdated  "
                 } else {
                     ""
                 },
-                Style::default().fg(Color::Magenta),
+                Style::default().fg(t.outdated),
             ),
             Span::styled(
                 a.body.lines().next().unwrap_or("").to_string(),
                 if dim {
-                    Style::default().fg(DIM)
+                    Style::default().fg(t.dim)
                 } else {
-                    Style::default()
+                    Style::default().fg(t.fg)
                 },
             ),
         ];
         let mut line = Line::from(spans);
         if i == cursor {
-            line = line.style(Style::default().bg(CURSOR_BG));
+            line = line.style(t.cursor_style(Style::default()));
         }
         lines.push(line);
     }
@@ -789,7 +828,7 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
         .skip(app.ann_scroll)
         .take(height)
         .collect();
-    f.render_widget(Paragraph::new(visible), area);
+    f.render_widget(Paragraph::new(visible).style(t.base_style()), area);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -804,6 +843,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
     let rex = app.rex_available();
     let filter_lines: Option<Vec<Line>> = match &app.overlay {
         Some(Overlay::Filter { cursor }) => {
@@ -813,7 +853,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                 let hidden = app.filter.hidden.contains(n);
                 let l = Line::from(format!(" [{}] hide {n}", if hidden { "x" } else { " " }));
                 v.push(if i == *cursor {
-                    l.style(Style::default().bg(CURSOR_BG))
+                    l.style(t.cursor_style(Style::default()))
                 } else {
                     l
                 });
@@ -823,18 +863,24 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                 if app.filter.hide_viewed { "x" } else { " " }
             ));
             v.push(if *cursor == names.len() {
-                l.style(Style::default().bg(CURSOR_BG))
+                l.style(t.cursor_style(Style::default()))
             } else {
                 l
             });
             v.push(Line::from(""));
             v.push(Line::styled(
                 " space toggle · esc close",
-                Style::default().fg(DIM),
+                Style::default().fg(t.dim),
             ));
             Some(v)
         }
         _ => None,
+    };
+    let modal_block = |title: &str| {
+        Block::bordered()
+            .title(title.to_string())
+            .border_style(Style::default().fg(t.gutter))
+            .style(t.base_style())
     };
     match app.overlay.as_mut() {
         None => {}
@@ -847,11 +893,13 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 text.push(Line::styled(
                     "  (Rex not detected — send keys disabled)",
-                    Style::default().fg(DIM),
+                    Style::default().fg(t.dim),
                 ));
             }
             f.render_widget(
-                Paragraph::new(text).block(Block::bordered().title(" help — any key to close ")),
+                Paragraph::new(text)
+                    .style(t.base_style())
+                    .block(modal_block(" help — any key to close ")),
                 r,
             );
         }
@@ -859,7 +907,9 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             let r = centered(area, 40, 3);
             f.render_widget(Clear, r);
             f.render_widget(
-                Paragraph::new(format!(" Delete annotation #{id}? (y/n)")).block(Block::bordered()),
+                Paragraph::new(format!(" Delete annotation #{id}? (y/n)"))
+                    .style(t.base_style())
+                    .block(modal_block("")),
                 r,
             );
         }
@@ -868,7 +918,41 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             let r = centered(area, 40, lines.len() as u16 + 2);
             f.render_widget(Clear, r);
             f.render_widget(
-                Paragraph::new(lines).block(Block::bordered().title(" file filter ")),
+                Paragraph::new(lines)
+                    .style(t.base_style())
+                    .block(modal_block(" file filter ")),
+                r,
+            );
+        }
+        Some(Overlay::Theme { cursor, .. }) => {
+            let r = centered(area, 68, theme::ALL.len() as u16 + 4);
+            f.render_widget(Clear, r);
+            let mut lines = Vec::new();
+            for (i, item) in theme::ALL.iter().enumerate() {
+                let active = item.name == t.name;
+                let mark = if active { "●" } else { " " };
+                let l = Line::from(vec![
+                    Span::styled(
+                        format!(" {mark} {:<16} ", item.name),
+                        Style::default().fg(t.fg),
+                    ),
+                    Span::styled(item.description, Style::default().fg(t.dim)),
+                ]);
+                lines.push(if i == *cursor {
+                    l.style(t.cursor_style(Style::default()))
+                } else {
+                    l
+                });
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                " j/k preview · enter apply · esc cancel",
+                Style::default().fg(t.dim),
+            ));
+            f.render_widget(
+                Paragraph::new(lines)
+                    .style(t.base_style())
+                    .block(modal_block(" theme ")),
                 r,
             );
         }
@@ -877,7 +961,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(Clear, r);
             let mut lines = vec![Line::styled(
                 " Send to which Rex block?",
-                Style::default().fg(DIM),
+                Style::default().fg(t.dim),
             )];
             for (i, c) in items.iter().enumerate() {
                 let tag = if c.is_agent { "agent" } else { "     " };
@@ -886,13 +970,15 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                     c.label, c.process, c.cwd
                 ));
                 lines.push(if i == *cursor {
-                    l.style(Style::default().bg(CURSOR_BG))
+                    l.style(t.cursor_style(Style::default()))
                 } else {
                     l
                 });
             }
             f.render_widget(
-                Paragraph::new(lines).block(Block::bordered().title(" agent block ")),
+                Paragraph::new(lines)
+                    .style(t.base_style())
+                    .block(modal_block(" agent block ")),
                 r,
             );
         }
@@ -933,10 +1019,11 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                 Block::bordered()
                     .title(title)
                     .title_bottom(hint)
+                    .style(t.base_style())
                     .border_style(Style::default().fg(if *confirm_discard {
-                        Color::Red
+                        t.deleted
                     } else {
-                        ACCENT
+                        t.accent
                     })),
             );
             f.render_widget(&**ta, r);
@@ -961,8 +1048,8 @@ const HELP: &[&str] = &[
     "  C        annotation list       v     toggle viewed",
     "  R        reload                Esc/q back",
     "  m        switch target         H/L 0 scroll long lines left/right/reset",
-    "  y / Y    copy current / all Draft   ?  help   ^c quit",
-    "  Annotation list (C): space select · Enter jump · y/p use selection",
+    "  ^t       theme picker          y / Y copy current / all Draft",
+    "  ?        help    ^c quit       C: space select · Enter jump · y/p use sel",
 ];
 
 const HELP_REX: &[&str] =

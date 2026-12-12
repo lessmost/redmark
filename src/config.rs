@@ -23,6 +23,7 @@ pub struct Config {
     pub feedback_template: Option<String>,
     pub osc52: bool,
     pub system_clipboard: bool,
+    pub theme: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +33,7 @@ struct RawConfig {
     categories: BTreeMap<String, RawCategory>,
     agents: Option<Vec<String>>,
     auto_reload: Option<bool>,
+    theme: Option<String>,
     rex: Option<RawRex>,
     feedback: Option<RawFeedback>,
     clipboard: Option<RawClipboard>,
@@ -162,6 +164,7 @@ impl Default for Config {
             feedback_template: None,
             osc52: true,
             system_clipboard: true,
+            theme: "terminal".into(),
         }
     }
 }
@@ -237,6 +240,9 @@ impl Config {
         }
         if let Some(v) = raw.auto_reload {
             self.auto_reload = v;
+        }
+        if let Some(t) = raw.theme {
+            self.theme = t;
         }
         if let Some(v) = raw.rex.and_then(|r| r.submit) {
             self.rex_submit = v;
