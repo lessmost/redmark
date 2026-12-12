@@ -1,0 +1,21 @@
+---
+source: src/feedback.rs
+expression: "render(\"Branch Changes: main...feat/login\", &[&a, &b, &c], None)"
+---
+Please address the following review comments on the current changes
+(Branch Changes: main...feat/login, 3 comments):
+
+1. src/auth/login.rs:42
+   ```rust
+   let token = req.header("Authorization").unwrap();
+   ```
+   Don't unwrap here — return 401.
+
+2. src/auth/session.rs (whole file)
+   This file shouldn't change; revert it.
+
+3. src/db/user.rs:-88 (deleted line)
+   ```rust
+   tx.commit()?;
+   ```
+   Why was the commit removed?

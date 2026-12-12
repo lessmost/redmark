@@ -1,0 +1,14 @@
+---
+source: tests/ui.rs
+expression: "render(&mut app, 100, 10)"
+---
+" redmark  Working Changes: HEAD vs working tree                                                     "
+"  A README.md  +1 -0                                                                                "
+"  M src/main.rs  +2 -2                                                                              "
+"  M tests/it.rs  +1 -1  [test]                                                                      "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+"                                                                                                    "
+" 3 files (1 hidden)                                                                          ? help "
