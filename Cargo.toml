@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "TUI for reviewing AI-agent code changes, annotating them, and sending feedback back to the agent"
 license = "MIT"
+repository = "https://github.com/lessmost/redmark"
 
 [[bin]]
 name = "redmark"
