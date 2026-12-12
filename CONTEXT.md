@@ -96,6 +96,7 @@ Single row cursor. In side-by-side it spans both columns; `h`/`l` pick the side 
 
 ### Annotation
 A reviewer comment on the change. Plain text in MVP (no categories / severity, no suggestion blocks, no reply threads).
+- **Global Annotation** — attached to the whole change (`M`).
 - **Line Annotation** — attached via a Line Anchor.
 - **File Annotation** — attached to a whole file.
 
@@ -181,7 +182,8 @@ Layered: built-in → `~/.config/redmark/config.toml` → `<repo>/.redmark.toml`
 | `t` | toggle tests | `Ctrl-P` | send all Draft & submit |
 | `f` | filter panel | `v` | toggle Viewed |
 | `T` | tree / flat File List | `R` | reload |
-| `m` | switch Review Target | `H` / `L` / `0` | horizontal scroll / reset |
+| `m` | switch Review Target | `W` | wrap long lines |
+| `M` | global note | `H` / `L` / `0` | horizontal scroll / reset |
 | `Ctrl-T` | theme picker | `?` | help |
 | `Ctrl-C` | quit | | |
 

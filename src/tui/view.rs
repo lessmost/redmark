@@ -29,6 +29,14 @@ impl RowMark {
             RowMark::Selected => base.bg(t.select_bg),
         }
     }
+
+    fn diff_style(self, t: &Theme, kind: LineKind, base: Style) -> Style {
+        match self {
+            RowMark::None => base,
+            RowMark::Cursor => t.diff_cursor_style(kind, base),
+            RowMark::Selected => base.bg(t.select_bg),
+        }
+    }
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -145,14 +153,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.screen == Screen::FileDiff {
         let mode = format!(
-            " {} · {}{}{}{} ",
+            " {} · {}{}{}{}{} ",
             match app.effective_layout() {
                 Layout::Inline => "inline",
                 Layout::Split => "split",
             },
             if app.full_file { "full" } else { "hunks" },
             if app.ignore_ws { " · -w" } else { "" },
-            if app.hscroll > 0 {
+            if app.wrap { " · wrap" } else { "" },
+            if !app.wrap && app.hscroll > 0 {
                 format!(" · →{}", app.hscroll)
             } else {
                 String::new()
@@ -330,6 +339,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     let layout = app.effective_layout();
     let side_pref = app.side;
     let hs = app.hscroll;
+    let wrap = app.wrap;
     let Some(v) = app.view.as_mut() else { return };
     if v.diff.binary || v.diff.too_large {
         let fc = &app.session.files[v.file_idx];
@@ -367,6 +377,9 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     let marks = live_marks(&app.store, &app.outdated, &path);
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     for ri in v.scroll..(v.scroll + height).min(v.rows.len()) {
+        if lines.len() >= height {
+            break;
+        }
         let row = &v.rows[ri];
         let is_cursor = ri == v.cursor;
         let in_sel = sel.is_some_and(|(a, b)| ri >= a && ri <= b);
@@ -377,8 +390,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             RowMark::None
         };
-        let line = match row {
-            Row::Gap(r) => Line::from(vec![Span::styled(
+        match row {
+            Row::Gap(r) => lines.push(Line::from(vec![Span::styled(
                 format!(
                     "{:>w$}  ⋯ {} unchanged lines (Enter to expand)",
                     "",
@@ -386,8 +399,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     w = numw * 2 + 1
                 ),
                 mark.style(t, Style::default().fg(t.gutter)),
-            )]),
-            Row::Body { ann, line } => body_line(
+            )])),
+            Row::Body { ann, line } => lines.push(body_line(
                 t,
                 app_store_get(&app.store, *ann),
                 *line,
@@ -396,16 +409,22 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                 mark,
                 area.width,
                 numw,
-            ),
+            )),
             Row::Line(i) => {
                 let l = &v.diff.lines[*i];
-                let mut spans = gutter_inline(t, l, numw, mark);
-                spans.push(ann_marker(t, &marks, l));
-                spans.extend(skip_cols(
-                    code_spans(t, l, v.hl.colors.get(i), v.words.get(i)),
+                push_inline_row(
+                    &mut lines,
+                    t,
+                    l,
+                    numw,
+                    mark,
+                    &marks,
+                    v.hl.colors.get(i),
+                    v.words.get(i),
                     hs,
-                ));
-                Line::from(spans)
+                    wrap,
+                    area.width as usize,
+                );
             }
             Row::Pair(o, n) => {
                 if split {
@@ -420,50 +439,90 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         RowMark::None
                     };
-                    let mut spans = split_half(
-                        t,
-                        &v.diff.lines,
-                        *o,
-                        Side::Old,
-                        numw,
-                        half,
-                        left_mark,
-                        &v.hl.colors,
-                        &v.words,
-                        hs,
-                        &marks,
-                    );
-                    spans.push(Span::styled("│", Style::default().fg(t.gutter)));
-                    spans.extend(split_half(
-                        t,
-                        &v.diff.lines,
-                        *n,
-                        Side::New,
-                        numw,
-                        half,
-                        right_mark,
-                        &v.hl.colors,
-                        &v.words,
-                        hs,
-                        &marks,
-                    ));
-                    Line::from(spans)
+                    if wrap {
+                        let left = split_half_wrapped(
+                            t,
+                            &v.diff.lines,
+                            *o,
+                            Side::Old,
+                            numw,
+                            half,
+                            left_mark,
+                            &v.hl.colors,
+                            &v.words,
+                            &marks,
+                        );
+                        let right = split_half_wrapped(
+                            t,
+                            &v.diff.lines,
+                            *n,
+                            Side::New,
+                            numw,
+                            half,
+                            right_mark,
+                            &v.hl.colors,
+                            &v.words,
+                            &marks,
+                        );
+                        let blank_half = || vec![Span::raw(" ".repeat(half))];
+                        for k in 0..left.len().max(right.len()) {
+                            let mut spans = left.get(k).cloned().unwrap_or_else(blank_half);
+                            spans.push(Span::styled("│", Style::default().fg(t.gutter)));
+                            spans.extend(right.get(k).cloned().unwrap_or_else(blank_half));
+                            lines.push(Line::from(spans));
+                        }
+                    } else {
+                        let mut spans = split_half(
+                            t,
+                            &v.diff.lines,
+                            *o,
+                            Side::Old,
+                            numw,
+                            half,
+                            left_mark,
+                            &v.hl.colors,
+                            &v.words,
+                            hs,
+                            &marks,
+                        );
+                        spans.push(Span::styled("│", Style::default().fg(t.gutter)));
+                        spans.extend(split_half(
+                            t,
+                            &v.diff.lines,
+                            *n,
+                            Side::New,
+                            numw,
+                            half,
+                            right_mark,
+                            &v.hl.colors,
+                            &v.words,
+                            hs,
+                            &marks,
+                        ));
+                        lines.push(Line::from(spans));
+                    }
                 } else {
                     // One side empty: single column.
                     let i = o.or(*n).expect("pair has a side");
                     let l = &v.diff.lines[i];
-                    let mut spans = gutter_inline(t, l, numw, mark);
-                    spans.push(ann_marker(t, &marks, l));
-                    spans.extend(skip_cols(
-                        code_spans(t, l, v.hl.colors.get(&i), v.words.get(&i)),
+                    push_inline_row(
+                        &mut lines,
+                        t,
+                        l,
+                        numw,
+                        mark,
+                        &marks,
+                        v.hl.colors.get(&i),
+                        v.words.get(&i),
                         hs,
-                    ));
-                    Line::from(spans)
+                        wrap,
+                        area.width as usize,
+                    );
                 }
             }
-        };
-        lines.push(line);
+        }
     }
+    lines.truncate(height);
     f.render_widget(Paragraph::new(lines).style(t.base_style()), area);
 }
 
@@ -481,8 +540,8 @@ fn gutter_inline(t: &Theme, l: &DiffLine, numw: usize, mark: RowMark) -> Vec<Spa
         LineKind::Del => ("-", t.del_sign),
         LineKind::Context => (" ", t.gutter),
     };
-    let num_style = mark.style(t, Style::default().fg(t.gutter));
-    let sign_style = mark.style(t, Style::default().fg(sign_fg));
+    let num_style = mark.diff_style(t, l.kind, Style::default().fg(t.gutter));
+    let sign_style = mark.diff_style(t, l.kind, Style::default().fg(sign_fg));
     vec![
         Span::styled(
             format!("{:>numw$} {:>numw$} ", n(l.old_no), n(l.new_no)),
@@ -536,6 +595,16 @@ fn code_spans(
     colors: Option<&LineColors>,
     words: Option<&Vec<std::ops::Range<usize>>>,
 ) -> Vec<Span<'static>> {
+    code_spans_inner(t, l, colors, words, true)
+}
+
+fn code_spans_inner(
+    t: &Theme,
+    l: &DiffLine,
+    colors: Option<&LineColors>,
+    words: Option<&Vec<std::ops::Range<usize>>>,
+    extend_bg: bool,
+) -> Vec<Span<'static>> {
     let (bg, word_style) = match l.kind {
         LineKind::Add => (t.add_bg, Some(t.add_word_style())),
         LineKind::Del => (t.del_bg, Some(t.del_word_style())),
@@ -579,7 +648,7 @@ fn code_spans(
         }
         spans.push(Span::styled(text[a..b].replace('\t', "    "), style));
     }
-    if let Some(bg) = bg {
+    if extend_bg && let Some(bg) = bg {
         // Extend the background to the line end.
         spans.push(Span::styled(" ".repeat(300), Style::default().bg(bg)));
     }
@@ -616,7 +685,7 @@ fn split_half(
         LineKind::Del => t.del_sign,
         LineKind::Context => t.gutter,
     };
-    let gutter_style = mark.style(t, Style::default().fg(num_fg));
+    let gutter_style = mark.diff_style(t, l.kind, Style::default().fg(num_fg));
     let no = l.line_no(side).map(|n| n.to_string()).unwrap_or_default();
     let mut spans = vec![
         Span::styled(format!("{no:>numw$} "), gutter_style),
@@ -680,6 +749,157 @@ fn clip(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
         out.push(Span::raw(" ".repeat(width - used)));
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_inline_row(
+    lines: &mut Vec<Line<'static>>,
+    t: &Theme,
+    l: &DiffLine,
+    numw: usize,
+    mark: RowMark,
+    marks: &std::collections::HashSet<(Side, u32)>,
+    colors: Option<&LineColors>,
+    words: Option<&Vec<std::ops::Range<usize>>>,
+    hs: usize,
+    wrap: bool,
+    total_w: usize,
+) {
+    if !wrap {
+        let mut spans = gutter_inline(t, l, numw, mark);
+        spans.push(ann_marker(t, marks, l));
+        spans.extend(skip_cols(code_spans_inner(t, l, colors, words, true), hs));
+        lines.push(Line::from(spans));
+        return;
+    }
+    let gutter_w = numw * 2 + 4;
+    let body_w = total_w.saturating_sub(gutter_w).max(1);
+    let bg = line_bg(t, l.kind);
+    let chunks = wrap_spans(code_spans_inner(t, l, colors, words, false), body_w, bg);
+    let cont_gutter = Span::styled(
+        format!("{:>w$} ", "", w = numw * 2 + 3),
+        mark.diff_style(t, l.kind, Style::default().fg(t.gutter)),
+    );
+    for (k, chunk) in chunks.into_iter().enumerate() {
+        let mut spans = if k == 0 {
+            let mut g = gutter_inline(t, l, numw, mark);
+            g.push(ann_marker(t, marks, l));
+            g
+        } else {
+            vec![cont_gutter.clone()]
+        };
+        spans.extend(chunk);
+        lines.push(Line::from(spans));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_half_wrapped(
+    t: &Theme,
+    lines: &[DiffLine],
+    idx: Option<usize>,
+    side: Side,
+    numw: usize,
+    width: usize,
+    mark: RowMark,
+    colors: &std::collections::HashMap<usize, LineColors>,
+    words: &std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>,
+    marks: &std::collections::HashSet<(Side, u32)>,
+) -> Vec<Vec<Span<'static>>> {
+    let Some(i) = idx else {
+        let gutter_style = mark.style(t, Style::default().fg(t.gutter));
+        return vec![vec![
+            Span::styled(format!("{:>numw$}  ", ""), gutter_style),
+            Span::styled(
+                " ".repeat(width.saturating_sub(numw + 2)),
+                Style::default().fg(t.gutter),
+            ),
+        ]];
+    };
+    let l = &lines[i];
+    let num_fg = match l.kind {
+        LineKind::Add => t.add_sign,
+        LineKind::Del => t.del_sign,
+        LineKind::Context => t.gutter,
+    };
+    let gutter_style = mark.diff_style(t, l.kind, Style::default().fg(num_fg));
+    let no = l.line_no(side).map(|n| n.to_string()).unwrap_or_default();
+    let body_w = width.saturating_sub(numw + 2).max(1);
+    let bg = line_bg(t, l.kind);
+    let chunks = wrap_spans(
+        code_spans_inner(t, l, colors.get(&i), words.get(&i), false),
+        body_w,
+        bg,
+    );
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(k, chunk)| {
+            let mut spans = if k == 0 {
+                vec![
+                    Span::styled(format!("{no:>numw$} "), gutter_style),
+                    ann_marker(t, marks, l),
+                ]
+            } else {
+                vec![Span::styled(format!("{:>numw$}  ", ""), gutter_style)]
+            };
+            spans.extend(chunk);
+            spans
+        })
+        .collect()
+}
+
+fn line_bg(t: &Theme, kind: LineKind) -> Option<Color> {
+    match kind {
+        LineKind::Add => t.add_bg,
+        LineKind::Del => t.del_bg,
+        LineKind::Context => None,
+    }
+}
+
+/// Split spans into display-width chunks of `width`, padding each chunk to `width`.
+fn wrap_spans(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    pad_bg: Option<Color>,
+) -> Vec<Vec<Span<'static>>> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    let pad_style = pad_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
+
+    let flush =
+        |rows: &mut Vec<Vec<Span<'static>>>, cur: &mut Vec<Span<'static>>, used: &mut usize| {
+            if *used < width {
+                cur.push(Span::styled(" ".repeat(width - *used), pad_style));
+            }
+            rows.push(std::mem::take(cur));
+            *used = 0;
+        };
+
+    for s in spans {
+        let mut buf = String::new();
+        for ch in s.content.chars() {
+            let w = ch.width().unwrap_or(0);
+            if used + w > width && used > 0 {
+                if !buf.is_empty() {
+                    cur.push(Span::styled(std::mem::take(&mut buf), s.style));
+                }
+                flush(&mut rows, &mut cur, &mut used);
+            }
+            buf.push(ch);
+            used += w;
+        }
+        if !buf.is_empty() {
+            cur.push(Span::styled(buf, s.style));
+        }
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        flush(&mut rows, &mut cur, &mut used);
+    }
+    rows
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,15 +976,20 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let cursor = app.ann_cursor.min(anns.len() - 1);
     let mut lines = Vec::new();
-    let mut last_path = "";
+    let mut last_path: Option<&str> = None;
     let mut cursor_line = 0;
     for (i, a) in anns.iter().enumerate() {
-        if a.path != last_path {
+        let heading = if a.anchor == Anchor::Global {
+            "(overall)"
+        } else {
+            a.path.as_str()
+        };
+        if last_path != Some(heading) {
             lines.push(Line::from(Span::styled(
-                a.path.clone(),
+                heading.to_string(),
                 Style::default().fg(t.dir).add_modifier(Modifier::BOLD),
             )));
-            last_path = &a.path;
+            last_path = Some(heading);
         }
         if i == cursor {
             cursor_line = lines.len();
@@ -776,6 +1001,7 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
             AnnState::Resolved => ("resolved", t.added),
         };
         let loc = match &a.anchor {
+            Anchor::Global => "(all)".to_string(),
             Anchor::File => "(file)".to_string(),
             Anchor::Line {
                 side: Side::Old,
@@ -1047,7 +1273,8 @@ const HELP: &[&str] = &[
     "  n/N      next / prev annot.    z     fold annotation bodies",
     "  C        annotation list       v     toggle viewed",
     "  R        reload                Esc/q back",
-    "  m        switch target         H/L 0 scroll long lines left/right/reset",
+    "  m        switch target         W     wrap long lines",
+    "  M        global note           H/L 0 scroll left/right/reset",
     "  ^t       theme picker          y / Y copy current / all Draft",
     "  ?        help    ^c quit       C: space select · Enter jump · y/p use sel",
 ];

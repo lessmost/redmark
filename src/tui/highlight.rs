@@ -15,7 +15,7 @@ use crate::tui::rows::change_pairs;
 use crate::tui::theme::{SyntaxMode, rgb_to_ansi};
 
 pub const MAX_HIGHLIGHT_BYTES: usize = 1024 * 1024;
-const MAX_WORD_DIFF_LEN: usize = 500;
+const MAX_WORD_DIFF_LEN: usize = 1000;
 const MIN_WORD_RATIO: f32 = 0.5;
 
 /// Foreground color runs (byte ranges) per line.
@@ -110,6 +110,13 @@ pub fn word_diff(diff: &FileDiff) -> HashMap<usize, Vec<Range<usize>>> {
     for (o, n) in change_pairs(diff) {
         let (a, b) = (&diff.lines[o].text, &diff.lines[n].text);
         if a.len() > MAX_WORD_DIFF_LEN || b.len() > MAX_WORD_DIFF_LEN {
+            let (ra, rb) = outside_shared_ends(a, b);
+            if !ra.is_empty() {
+                out.insert(o, ra);
+            }
+            if !rb.is_empty() {
+                out.insert(n, rb);
+            }
             continue;
         }
         let (ta, tb) = (tokenize(a), tokenize(b));
@@ -136,10 +143,51 @@ pub fn word_diff(diff: &FileDiff) -> HashMap<usize, Vec<Range<usize>>> {
                 }
             }
         }
-        out.insert(o, ra);
-        out.insert(n, rb);
+        out.insert(o, merge_tiny_gaps(a, ra));
+        out.insert(n, merge_tiny_gaps(b, rb));
     }
     out
+}
+
+/// Join two changed ranges separated by only a single unchanged character
+/// (like `@pierre/diffs`'s `word-alt`), so `old value` → `new thing` is one span.
+fn merge_tiny_gaps(s: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(prev) = out.last_mut()
+            && prev.end < r.start
+            && s.is_char_boundary(prev.end)
+            && s.is_char_boundary(r.start)
+            && s[prev.end..r.start].chars().count() == 1
+        {
+            prev.end = r.end;
+        } else {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Fallback for very long lines: highlight everything between the common prefix and suffix.
+fn outside_shared_ends(a: &str, b: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let prefix: usize = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum();
+    let suffix: usize = a[prefix..]
+        .chars()
+        .rev()
+        .zip(b[prefix..].chars().rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum();
+    let range = |len: usize| -> Vec<Range<usize>> {
+        let end = len.saturating_sub(suffix);
+        (prefix < end).then_some(prefix..end).into_iter().collect()
+    };
+    (range(a.len()), range(b.len()))
 }
 
 fn push_merge(v: &mut Vec<Range<usize>>, r: Range<usize>) {
@@ -196,6 +244,22 @@ mod tests {
         let w = word_diff(&d);
         assert_eq!(&d.lines[0].text[w[&0][0].clone()], "foo");
         assert_eq!(&d.lines[1].text[w[&1][0].clone()], "bar");
+    }
+
+    #[test]
+    fn merges_single_char_gaps_and_handles_long_lines() {
+        let d = parse_patch(b"@@ -1 +1 @@\n-let s = \"old value\" + same_tail;\n+let s = \"new thing\" + same_tail;\n");
+        let w = word_diff(&d);
+        assert_eq!(w[&0].len(), 1);
+        assert_eq!(&d.lines[0].text[w[&0][0].clone()], "old value");
+        assert_eq!(&d.lines[1].text[w[&1][0].clone()], "new thing");
+
+        let pad = "a".repeat(1100);
+        let p = format!("@@ -1 +1 @@\n-{pad}OLD{pad}\n+{pad}NEW{pad}\n");
+        let d2 = parse_patch(p.as_bytes());
+        let w2 = word_diff(&d2);
+        assert_eq!(&d2.lines[0].text[w2[&0][0].clone()], "OLD");
+        assert_eq!(&d2.lines[1].text[w2[&1][0].clone()], "NEW");
     }
 
     #[test]

@@ -121,6 +121,8 @@ pub struct App {
     pub file_cats: Vec<Option<String>>,
     /// Horizontal scroll (display columns) for long lines in the File Diff.
     pub hscroll: usize,
+    /// Soft-wrap long lines in File Diff (`W`).
+    pub wrap: bool,
     /// Channel for background jobs; `None` runs them synchronously (tests).
     pub bg_tx: Option<std::sync::mpsc::Sender<crate::tui::Msg>>,
     pub theme: Theme,
@@ -182,6 +184,7 @@ impl App {
             quit: false,
             file_cats: Vec::new(),
             hscroll: 0,
+            wrap: false,
             bg_tx: None,
             theme,
             terminal_theme: theme::TERMINAL,
@@ -189,6 +192,9 @@ impl App {
             viewport: (40, 120),
         };
         app.recategorize();
+        if app.store.follow_renames(&app.session.files) {
+            app.save_store();
+        }
         app.signatures = app.compute_signatures();
         app.refresh_viewed();
         app.recompute_outdated();
@@ -278,6 +284,9 @@ impl App {
                 self.changed_since_load.clear();
                 self.changes_pending = false;
                 self.recategorize();
+                if self.store.follow_renames(&self.session.files) {
+                    self.save_store();
+                }
                 self.signatures = self.compute_signatures();
                 self.refresh_viewed();
                 self.recompute_outdated();
@@ -348,12 +357,15 @@ impl App {
             .collect();
         let mut v: Vec<&Annotation> = self.store.data.annotations.iter().collect();
         v.sort_by_key(|a| {
-            (
-                order.get(a.path.as_str()).copied().unwrap_or(usize::MAX),
-                a.path.clone(),
-                a.sort_key(),
-                a.id,
-            )
+            let file_ord = if a.anchor == Anchor::Global {
+                0
+            } else {
+                order
+                    .get(a.path.as_str())
+                    .map(|i| i + 1)
+                    .unwrap_or(usize::MAX)
+            };
+            (file_ord, a.path.clone(), a.sort_key(), a.id)
         });
         v
     }
@@ -467,6 +479,9 @@ impl App {
             return;
         }
         self.recategorize();
+        if self.store.follow_renames(&self.session.files) {
+            self.save_store();
+        }
         let new_sigs = self.compute_signatures();
         self.changed_since_load = new_sigs
             .iter()
@@ -699,6 +714,16 @@ impl App {
                 self.cycle_target();
                 return None;
             }
+            KeyCode::Char('M') => {
+                self.open_editor(
+                    EditTarget::New {
+                        path: String::new(),
+                        anchor: Anchor::Global,
+                    },
+                    "",
+                );
+                return None;
+            }
             KeyCode::Char('n') if !ctrl => {
                 self.jump_annotation(true);
                 return None;
@@ -913,6 +938,10 @@ impl App {
             KeyCode::Char('L') => self.hscroll += 8,
             KeyCode::Char('H') => self.hscroll = self.hscroll.saturating_sub(8),
             KeyCode::Char('0') => self.hscroll = 0,
+            KeyCode::Char('W') => {
+                self.wrap = !self.wrap;
+                self.set_message(if self.wrap { "wrap on" } else { "wrap off" });
+            }
             KeyCode::Char('z') => {
                 self.fold_bodies = !self.fold_bodies;
                 self.rebuild_rows(None);
@@ -1269,6 +1298,13 @@ impl App {
     }
 
     pub fn goto_annotation(&mut self, path: &str, id: u64) {
+        if path.is_empty() {
+            self.screen = Screen::AnnotationList;
+            if let Some(p) = self.ordered_annotations().iter().position(|a| a.id == id) {
+                self.ann_cursor = p;
+            }
+            return;
+        }
         let Some(idx) = self.session.find(path) else {
             self.set_message(format!("{path} is no longer changed"));
             return;

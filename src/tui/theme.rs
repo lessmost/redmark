@@ -36,6 +36,8 @@ pub struct Theme {
     pub del_sign: Color,
 
     pub cursor_bg: Option<Color>,
+    pub added_cursor_bg: Option<Color>,
+    pub removed_cursor_bg: Option<Color>,
     pub cursor_modifier: Modifier,
     pub select_bg: Color,
 
@@ -103,6 +105,19 @@ impl Theme {
         s.add_modifier(self.cursor_modifier)
     }
 
+    pub fn diff_cursor_style(&self, kind: crate::model::LineKind, base: Style) -> Style {
+        let bg = match kind {
+            crate::model::LineKind::Add => self.added_cursor_bg.or(self.cursor_bg),
+            crate::model::LineKind::Del => self.removed_cursor_bg.or(self.cursor_bg),
+            crate::model::LineKind::Context => self.cursor_bg,
+        };
+        let s = match bg {
+            Some(bg) => base.bg(bg),
+            None => base,
+        };
+        s.add_modifier(self.cursor_modifier)
+    }
+
     /// Build a `terminal` theme whose diff tints and UI surfaces are blended
     /// directly from the terminal's own background and ANSI colors (inspired by
     /// leaf's `Palette::from_theme`).
@@ -140,6 +155,8 @@ impl Theme {
             del_word_fg: None,
             del_sign: fg_slot(p.red),
             cursor_bg: Some(tint(p.blue, 0.16)),
+            added_cursor_bg: Some(tint(p.green, 0.30)),
+            removed_cursor_bg: Some(tint(p.red, 0.30)),
             cursor_modifier: Modifier::empty(),
             select_bg: tint(p.blue, 0.30),
             gutter: tint(ink, 0.48),
@@ -179,6 +196,8 @@ pub const TERMINAL: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Red,
     cursor_bg: None,
+    added_cursor_bg: None,
+    removed_cursor_bg: None,
     cursor_modifier: Modifier::REVERSED,
     select_bg: Color::Blue,
     gutter: Color::DarkGray,
@@ -216,6 +235,8 @@ pub const DARK: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Rgb(0xf3, 0x8b, 0xa8),
     cursor_bg: Some(Color::Rgb(0x3b, 0x3f, 0x51)),
+    added_cursor_bg: Some(Color::Rgb(0x25, 0x4b, 0x34)),
+    removed_cursor_bg: Some(Color::Rgb(0x5c, 0x26, 0x2c)),
     cursor_modifier: Modifier::empty(),
     select_bg: Color::Rgb(0x2d, 0x3f, 0x6b),
     gutter: Color::Rgb(0x6c, 0x70, 0x86),
@@ -253,6 +274,8 @@ pub const LIGHT: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Rgb(0xcf, 0x22, 0x2e),
     cursor_bg: Some(Color::Rgb(0xea, 0xee, 0xf2)),
+    added_cursor_bg: Some(Color::Rgb(0xc7, 0xf7, 0xd4)),
+    removed_cursor_bg: Some(Color::Rgb(0xff, 0xd1, 0xce)),
     cursor_modifier: Modifier::empty(),
     select_bg: Color::Rgb(0xdd, 0xf4, 0xff),
     gutter: Color::Rgb(0x6e, 0x77, 0x81),
@@ -290,6 +313,8 @@ pub const TOKYO_NIGHT: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Rgb(0xf7, 0x76, 0x8e),
     cursor_bg: Some(Color::Rgb(0x29, 0x2e, 0x42)),
+    added_cursor_bg: Some(Color::Rgb(0x26, 0x47, 0x3d)),
+    removed_cursor_bg: Some(Color::Rgb(0x55, 0x27, 0x35)),
     cursor_modifier: Modifier::empty(),
     select_bg: Color::Rgb(0x28, 0x34, 0x57),
     gutter: Color::Rgb(0x56, 0x5f, 0x89),
@@ -327,6 +352,8 @@ pub const GRUVBOX_DARK: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Rgb(0xfb, 0x49, 0x34),
     cursor_bg: Some(Color::Rgb(0x3c, 0x38, 0x36)),
+    added_cursor_bg: Some(Color::Rgb(0x3c, 0x50, 0x2c)),
+    removed_cursor_bg: Some(Color::Rgb(0x5e, 0x29, 0x26)),
     cursor_modifier: Modifier::empty(),
     select_bg: Color::Rgb(0x45, 0x52, 0x5e),
     gutter: Color::Rgb(0x7c, 0x6f, 0x64),
@@ -364,6 +391,8 @@ pub const SOLARIZED_DARK: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Rgb(0xdc, 0x32, 0x2f),
     cursor_bg: Some(Color::Rgb(0x07, 0x36, 0x42)),
+    added_cursor_bg: Some(Color::Rgb(0x12, 0x4c, 0x34)),
+    removed_cursor_bg: Some(Color::Rgb(0x55, 0x21, 0x27)),
     cursor_modifier: Modifier::empty(),
     select_bg: Color::Rgb(0x13, 0x48, 0x62),
     gutter: Color::Rgb(0x58, 0x6e, 0x75),
@@ -401,6 +430,8 @@ pub const SOLARIZED_LIGHT: Theme = Theme {
     del_word_fg: None,
     del_sign: Color::Rgb(0xdc, 0x32, 0x2f),
     cursor_bg: Some(Color::Rgb(0xee, 0xe8, 0xd5)),
+    added_cursor_bg: Some(Color::Rgb(0xd6, 0xea, 0xb8)),
+    removed_cursor_bg: Some(Color::Rgb(0xf7, 0xc8, 0xc2)),
     cursor_modifier: Modifier::empty(),
     select_bg: Color::Rgb(0xd3, 0xe5, 0xf0),
     gutter: Color::Rgb(0x93, 0xa1, 0xa1),

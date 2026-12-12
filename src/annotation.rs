@@ -13,6 +13,7 @@ use crate::model::{FileDiff, Side};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Anchor {
+    Global,
     File,
     Line {
         side: Side,
@@ -46,7 +47,7 @@ impl Annotation {
     /// Display / sort key: (line on its side, side). File annotations sort first.
     pub fn sort_key(&self) -> (u32, u8) {
         match &self.anchor {
-            Anchor::File => (0, 0),
+            Anchor::Global | Anchor::File => (0, 0),
             Anchor::Line { side, start, .. } => (*start, if *side == Side::Old { 1 } else { 2 }),
         }
     }
@@ -55,6 +56,7 @@ impl Annotation {
     /// `diff` is `None` when the file is no longer part of the review.
     pub fn is_outdated(&self, diff: Option<&FileDiff>) -> bool {
         match &self.anchor {
+            Anchor::Global => false,
             Anchor::File => diff.is_none(),
             Anchor::Line {
                 side,
@@ -171,6 +173,31 @@ impl Store {
             a.sent_at = Some(t);
         }
     }
+
+    /// Move annotations and viewed marks kept under a renamed file's old path
+    /// to its new path. Returns `true` when anything moved.
+    pub fn follow_renames(&mut self, files: &[crate::model::FileChange]) -> bool {
+        let mut moved = false;
+        for f in files {
+            let Some(old) = &f.old_path else { continue };
+            if old == &f.path {
+                continue;
+            }
+            for a in &mut self.data.annotations {
+                if a.path == *old {
+                    a.path = f.path.clone();
+                    moved = true;
+                }
+            }
+            if !self.data.viewed.contains_key(&f.path)
+                && let Some(hash) = self.data.viewed.remove(old)
+            {
+                self.data.viewed.insert(f.path.clone(), hash);
+                moved = true;
+            }
+        }
+        moved
+    }
 }
 
 pub fn content_hash(bytes: &[u8]) -> String {
@@ -250,5 +277,28 @@ mod tests {
         s.mark_sent(&[a, b]);
         assert_eq!(s.get(a).unwrap().state, AnnState::Sent);
         assert_eq!(s.get(b).unwrap().state, AnnState::Resolved);
+    }
+
+    #[test]
+    fn follow_renames_moves_annotations_and_viewed() {
+        let mut s = Store::load(PathBuf::from("/nonexistent/x.json")).unwrap();
+        let id = s.add("old.rs", Anchor::File, "note".into());
+        s.data.viewed.insert("old.rs".into(), "hash1".into());
+        let files = vec![crate::model::FileChange {
+            path: "new.rs".into(),
+            old_path: Some("old.rs".into()),
+            status: crate::model::Status::Renamed,
+            added: 0,
+            removed: 0,
+            binary: false,
+            untracked: false,
+        }];
+        assert!(s.follow_renames(&files));
+        assert_eq!(s.get(id).unwrap().path, "new.rs");
+        assert!(!s.data.viewed.contains_key("old.rs"));
+        assert_eq!(
+            s.data.viewed.get("new.rs").map(String::as_str),
+            Some("hash1")
+        );
     }
 }

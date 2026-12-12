@@ -288,3 +288,37 @@ fn theme_picker_previews_applies_and_reverts() {
     assert_eq!(app.theme.name, "light");
     assert!(app.overlay.is_none());
 }
+
+#[test]
+fn soft_wrap_reveals_long_lines() {
+    let (d, mut app) = setup();
+    let long = format!("{}WRAP_TAIL\n", "x".repeat(140));
+    write(d.path(), "README.md", &long);
+    key(&mut app, KeyCode::Char('R'));
+    key(&mut app, KeyCode::Enter);
+    let off = render(&mut app, 80, 10);
+    assert!(!off.contains("WRAP_TAIL"));
+    key(&mut app, KeyCode::Char('W'));
+    assert!(app.wrap);
+    let on = render(&mut app, 80, 10);
+    assert!(on.contains("WRAP_TAIL"), "{on}");
+    assert!(on.contains("wrap"), "{on}");
+}
+
+#[test]
+fn global_note_sorts_first_in_feedback_and_list() {
+    let (_d, mut app) = setup();
+    key(&mut app, KeyCode::Char('A'));
+    typ(&mut app, "file comment");
+    ctrl(&mut app, 's');
+    key(&mut app, KeyCode::Char('M'));
+    typ(&mut app, "overall direction");
+    ctrl(&mut app, 's');
+    let fb = app.feedback_for(&app.draft_ids());
+    let idx_global = fb.find("1. (overall)").expect("global first");
+    let idx_file = fb.find("2. README.md").expect("file second");
+    assert!(idx_global < idx_file);
+    key(&mut app, KeyCode::Char('C'));
+    let list = render(&mut app, 100, 15);
+    assert!(list.contains("(overall)"), "{list}");
+}

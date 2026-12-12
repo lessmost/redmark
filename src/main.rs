@@ -87,12 +87,15 @@ fn main() -> Result<()> {
             .filter(|a| a.state == AnnState::Draft)
             .collect();
         anns.sort_by_key(|a| {
-            (
-                order.get(a.path.as_str()).copied().unwrap_or(usize::MAX),
-                a.path.clone(),
-                a.sort_key(),
-                a.id,
-            )
+            let file_ord = if a.anchor == redmark::annotation::Anchor::Global {
+                0
+            } else {
+                order
+                    .get(a.path.as_str())
+                    .map(|i| i + 1)
+                    .unwrap_or(usize::MAX)
+            };
+            (file_ord, a.path.clone(), a.sort_key(), a.id)
         });
         if anns.is_empty() {
             eprintln!("no Draft annotations");

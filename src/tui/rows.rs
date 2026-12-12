@@ -116,7 +116,7 @@ pub fn build_rows(diff: &FileDiff, anns: &[&Annotation], opts: &RowOptions) -> V
 }
 
 /// Pair lines for side-by-side: context lines pair with themselves; within a
-/// change block, deletions pair with additions in order.
+/// change block of unequal size, shift the shorter side to align similar lines.
 pub fn pair_lines(diff: &FileDiff, r: Range<usize>) -> Vec<(Option<usize>, Option<usize>)> {
     let mut out = Vec::new();
     let mut i = r.start;
@@ -135,11 +135,83 @@ pub fn pair_lines(diff: &FileDiff, r: Range<usize>) -> Vec<(Option<usize>, Optio
             }
             i += 1;
         }
-        for k in 0..dels.len().max(adds.len()) {
-            out.push((dels.get(k).copied(), adds.get(k).copied()));
+        let old_texts: Vec<&str> = dels
+            .iter()
+            .map(|&idx| diff.lines[idx].text.as_str())
+            .collect();
+        let new_texts: Vec<&str> = adds
+            .iter()
+            .map(|&idx| diff.lines[idx].text.as_str())
+            .collect();
+        let shift = best_shift(&old_texts, &new_texts);
+        if adds.len() >= dels.len() {
+            for &a in &adds[..shift] {
+                out.push((None, Some(a)));
+            }
+            for k in 0..dels.len() {
+                out.push((Some(dels[k]), Some(adds[shift + k])));
+            }
+            for &a in &adds[shift + dels.len()..] {
+                out.push((None, Some(a)));
+            }
+        } else {
+            for &d in &dels[..shift] {
+                out.push((Some(d), None));
+            }
+            for k in 0..adds.len() {
+                out.push((Some(dels[shift + k]), Some(adds[k])));
+            }
+            for &d in &dels[shift + adds.len()..] {
+                out.push((Some(d), None));
+            }
         }
     }
     out
+}
+
+/// Optimal shift of the shorter side along the longer side of a change block.
+fn best_shift(old: &[&str], new: &[&str]) -> usize {
+    const MAX_COMPARISONS: usize = 4096;
+    const MIN_IMPROVEMENT_PER_PAIR: f32 = 0.25;
+
+    let pairs = old.len().min(new.len());
+    let surplus = old.len().abs_diff(new.len());
+    if pairs == 0 || surplus == 0 || pairs.saturating_mul(surplus + 1) > MAX_COMPARISONS {
+        return 0;
+    }
+    let strip = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let old_s: Vec<String> = old.iter().map(|s| strip(s)).collect();
+    let new_s: Vec<String> = new.iter().map(|s| strip(s)).collect();
+    let new_longer = new_s.len() > old_s.len();
+
+    let score = |offset: usize| -> f32 {
+        (0..pairs)
+            .map(|k| {
+                let (a, b) = if new_longer {
+                    (&old_s[k], &new_s[k + offset])
+                } else {
+                    (&old_s[k + offset], &new_s[k])
+                };
+                if a.is_empty() && b.is_empty() {
+                    1.0
+                } else {
+                    similar::TextDiff::from_chars(a.as_str(), b.as_str()).ratio()
+                }
+            })
+            .sum()
+    };
+
+    let base = score(0);
+    let mut best = base + (pairs as f32) * MIN_IMPROVEMENT_PER_PAIR;
+    let mut best_offset = 0;
+    for shift in 1..=surplus {
+        let s = score(shift);
+        if s > best {
+            best = s;
+            best_offset = shift;
+        }
+    }
+    best_offset
 }
 
 /// Pairs (del idx, add idx) over the whole file, used for word-level diff.
@@ -249,6 +321,18 @@ mod tests {
         assert_eq!(pairs[5], (Some(5), Some(7)));
         assert_eq!(pairs[6], (Some(6), None));
         assert_eq!(change_pairs(&d), vec![(5, 7)]);
+    }
+
+    #[test]
+    fn split_shifts_to_align_similar_line() {
+        let p = "@@ -1,1 +1,3 @@\n-    return compute_value(alpha, beta);\n+    // newly added comment\n+    let guard = check();\n+    return compute_value(alpha, gamma);\n";
+        let d = parse_patch(p.as_bytes());
+        let pairs = pair_lines(&d, 0..d.lines.len());
+        assert_eq!(
+            pairs,
+            vec![(None, Some(1)), (None, Some(2)), (Some(0), Some(3))]
+        );
+        assert_eq!(change_pairs(&d), vec![(0, 3)]);
     }
 
     #[test]

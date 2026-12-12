@@ -45,6 +45,7 @@ pub fn render(target_label: &str, anns: &[&Annotation], template: Option<&str>) 
 
 pub fn location(a: &Annotation) -> String {
     match &a.anchor {
+        Anchor::Global => "(overall)".into(),
         Anchor::File => format!("{} (whole file)", a.path),
         Anchor::Line {
             side: Side::New,
