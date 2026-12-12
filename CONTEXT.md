@@ -181,11 +181,11 @@ Layered: built-in → `~/.config/redmark/config.toml` → `<repo>/.redmark.toml`
 | `t` | toggle tests | `Ctrl-P` | send all Draft & submit |
 | `f` | filter panel | `v` | toggle Viewed |
 | `T` | tree / flat File List | `R` | reload |
+| `m` | switch Review Target | `H` / `L` / `0` | horizontal scroll / reset |
 | `?` | help | `Ctrl-C` | quit |
 
 Editing an annotation that was already Sent returns it to Draft (it needs re-sending).
 
 ## Open (decide during implementation)
 - Rename detection threshold (`-M` level) and display of rename + modify.
-- Switching Review Target inside the UI (vs. CLI flags only).
 - Performance budget for very large diffs (file count / line count limits).

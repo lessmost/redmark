@@ -17,6 +17,8 @@ use app::{Action, App};
 
 pub enum Msg {
     FsChanged,
+    /// Background syntax highlighting finished for a generation.
+    Highlighted(u64, highlight::Highlighted),
 }
 
 pub fn run(mut app: App, rx: mpsc::Receiver<Msg>) -> Result<()> {
@@ -57,6 +59,7 @@ fn event_loop(
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 Msg::FsChanged => app.on_fs_change(),
+                Msg::Highlighted(gen_id, hl) => app.on_highlighted(gen_id, hl),
             }
         }
         if app.quit {

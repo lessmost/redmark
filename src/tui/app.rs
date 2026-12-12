@@ -68,6 +68,8 @@ pub struct DiffView {
     pub scroll: usize,
     pub selection: Option<usize>,
     pub hl: Highlighted,
+    /// Generation id of the pending background highlight job.
+    pub hl_gen: u64,
     pub words: HashMap<usize, Vec<std::ops::Range<usize>>>,
 }
 
@@ -110,6 +112,13 @@ pub struct App {
     pub changes_pending: bool,
     pub message: Option<(String, Instant)>,
     pub quit: bool,
+    /// Category of each file in `session.files` (cached; recomputed on load).
+    pub file_cats: Vec<Option<String>>,
+    /// Horizontal scroll (display columns) for long lines in the File Diff.
+    pub hscroll: usize,
+    /// Channel for background jobs; `None` runs them synchronously (tests).
+    pub bg_tx: Option<std::sync::mpsc::Sender<crate::tui::Msg>>,
+    hl_counter: u64,
     /// Last drawn body height / width, for paging and layout defaults.
     pub viewport: (u16, u16),
 }
@@ -124,9 +133,7 @@ impl App {
         rex: Option<RexCli>,
         agent_flag: Option<String>,
     ) -> Result<Self> {
-        let mut categorizer = Categorizer::new(&cfg)?;
-        let paths: Vec<&str> = session.files.iter().map(|f| f.path.as_str()).collect();
-        categorizer.load_generated_attrs(&session.git, &paths);
+        let categorizer = Categorizer::new(&cfg)?;
         let filter = FileFilter::from_config(&cfg);
         let mut app = Self {
             session,
@@ -158,8 +165,13 @@ impl App {
             changes_pending: false,
             message: None,
             quit: false,
+            file_cats: Vec::new(),
+            hscroll: 0,
+            bg_tx: None,
+            hl_counter: 0,
             viewport: (40, 120),
         };
+        app.recategorize();
         app.signatures = app.compute_signatures();
         app.refresh_viewed();
         app.recompute_outdated();
@@ -188,11 +200,76 @@ impl App {
         (0..self.session.files.len())
             .filter(|&i| {
                 let p = &self.session.files[i].path;
-                !self
-                    .filter
-                    .hides(self.categorizer.categorize(p), self.is_viewed(p))
+                let cat = self.file_cats.get(i).and_then(|c| c.as_deref());
+                !self.filter.hides(cat, self.is_viewed(p))
             })
             .collect()
+    }
+
+    fn recategorize(&mut self) {
+        let paths: Vec<&str> = self.session.files.iter().map(|f| f.path.as_str()).collect();
+        self.categorizer
+            .load_generated_attrs(&self.session.git, &paths);
+        self.file_cats = self
+            .session
+            .files
+            .iter()
+            .map(|f| self.categorizer.categorize(&f.path).map(String::from))
+            .collect();
+    }
+
+    /// Cycle Working → Branch → Branch + uncommitted → Working.
+    pub fn cycle_target(&mut self) {
+        use crate::target::ReviewTarget;
+        let base = match &self.session.target {
+            ReviewTarget::Branch { base, .. } => Some(base.clone()),
+            ReviewTarget::Working => self.session.git.default_base(),
+        };
+        let next = match &self.session.target {
+            ReviewTarget::Working => base.map(|base| ReviewTarget::Branch {
+                base,
+                include_uncommitted: false,
+            }),
+            ReviewTarget::Branch {
+                base,
+                include_uncommitted: false,
+            } => Some(ReviewTarget::Branch {
+                base: base.clone(),
+                include_uncommitted: true,
+            }),
+            ReviewTarget::Branch { .. } => Some(ReviewTarget::Working),
+        };
+        let Some(next) = next else {
+            self.set_message("no default branch found; start with --base <ref>");
+            return;
+        };
+        let git = self.session.git.clone();
+        let loaded = Session::load(git.clone(), next, self.ignore_ws).and_then(|s| {
+            let path = Store::file_path(&git.git_dir()?, &s.target.key());
+            Ok((s, Store::load(path)?))
+        });
+        match loaded {
+            Ok((session, store)) => {
+                self.session = session;
+                self.store = store;
+                self.view = None;
+                self.screen = Screen::FileList;
+                self.list_cursor = 0;
+                self.list_scroll = 0;
+                self.ann_cursor = 0;
+                self.ann_selected.clear();
+                self.changed_since_load.clear();
+                self.changes_pending = false;
+                self.recategorize();
+                self.signatures = self.compute_signatures();
+                self.refresh_viewed();
+                self.recompute_outdated();
+                self.clamp_list();
+                let label = self.session.label.clone();
+                self.set_message(format!("now reviewing {label}"));
+            }
+            Err(e) => self.set_message(format!("cannot switch: {e}")),
+        }
     }
 
     pub fn hidden_count(&self) -> usize {
@@ -372,9 +449,7 @@ impl App {
             self.set_message(format!("reload failed: {e}"));
             return;
         }
-        let paths: Vec<&str> = self.session.files.iter().map(|f| f.path.as_str()).collect();
-        self.categorizer
-            .load_generated_attrs(&self.session.git, &paths);
+        self.recategorize();
         let new_sigs = self.compute_signatures();
         self.changed_since_load = new_sigs
             .iter()
@@ -386,9 +461,11 @@ impl App {
         self.recompute_outdated();
         self.changes_pending = false;
         let changed = self.changed_since_load.len();
+        let hscroll = self.hscroll;
         match keep_path.and_then(|p| self.session.find(&p)) {
             Some(idx) if self.screen == Screen::FileDiff => {
                 self.open_file(idx);
+                self.hscroll = hscroll;
                 if let (Some(v), Some(loc)) = (self.view.as_mut(), keep_loc) {
                     v.cursor = rows::find_location(&v.diff, &v.rows, &loc);
                 }
@@ -403,6 +480,14 @@ impl App {
         let n = self.list_rows().len();
         self.list_cursor = self.list_cursor.min(n.saturating_sub(1));
         self.set_message(format!("reloaded ({changed} changed)"));
+    }
+
+    pub fn on_highlighted(&mut self, gen_id: u64, hl: Highlighted) {
+        if let Some(v) = self.view.as_mut()
+            && v.hl_gen == gen_id
+        {
+            v.hl = hl;
+        }
     }
 
     pub fn on_fs_change(&mut self) {
@@ -422,8 +507,21 @@ impl App {
                 FileDiff::default()
             }
         };
-        let hl = highlight::highlight(&path, &diff);
         let words = highlight::word_diff(&diff);
+        self.hl_counter += 1;
+        let hl_gen = self.hl_counter;
+        let hl = match &self.bg_tx {
+            Some(tx) => {
+                let (tx, p, d) = (tx.clone(), path.clone(), diff.clone());
+                std::thread::spawn(move || {
+                    let hl = highlight::highlight(&p, &d);
+                    let _ = tx.send(crate::tui::Msg::Highlighted(hl_gen, hl));
+                });
+                Highlighted::default()
+            }
+            None => highlight::highlight(&path, &diff),
+        };
+        self.hscroll = 0;
         // Update outdated flags for this file's annotations.
         for a in self.store.for_file(&path) {
             if a.is_outdated(Some(&diff)) {
@@ -447,6 +545,7 @@ impl App {
             scroll: 0,
             selection: None,
             hl,
+            hl_gen,
             words,
         });
         self.rebuild_rows(None);
@@ -536,6 +635,10 @@ impl App {
             }
             KeyCode::Char('C') => {
                 self.screen = Screen::AnnotationList;
+                return None;
+            }
+            KeyCode::Char('m') => {
+                self.cycle_target();
                 return None;
             }
             KeyCode::Char('n') if !ctrl => {
@@ -749,6 +852,9 @@ impl App {
                 self.set_message(if self.full_file { "full file" } else { "hunks" });
             }
             KeyCode::Char('b') => self.sidebar = Some(!self.sidebar_on()),
+            KeyCode::Char('L') => self.hscroll += 8,
+            KeyCode::Char('H') => self.hscroll = self.hscroll.saturating_sub(8),
+            KeyCode::Char('0') => self.hscroll = 0,
             KeyCode::Char('z') => {
                 self.fold_bodies = !self.fold_bodies;
                 self.rebuild_rows(None);

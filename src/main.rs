@@ -103,9 +103,10 @@ fn main() -> Result<()> {
     let root = git.root.clone();
     let session = Session::load(git, target, false).context("failed to load changes")?;
     let rex = RexCli::detect(runner, &root);
-    let app = tui::app::App::new(session, cfg, store, rex, cli.agent_block)?;
+    let mut app = tui::app::App::new(session, cfg, store, rex, cli.agent_block)?;
 
     let (tx, rx) = std::sync::mpsc::channel();
+    app.bg_tx = Some(tx.clone());
     let _watcher = watch::spawn(&root, &git_dir, move || {
         let _ = tx.send(tui::Msg::FsChanged);
     })

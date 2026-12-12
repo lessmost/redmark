@@ -16,4 +16,4 @@ Write to the clipboard with the **OSC 52** escape sequence first; fall back to t
 ## Consequences
 - Terminals may cap OSC 52 payload size or require opt-in; large feedback may be truncated — surface an error and suggest `--print-feedback`.
 - Success of OSC 52 cannot be confirmed by the app; the status bar says "copied (OSC 52)".
-- Needs verification that Rex forwards OSC 52 to the client.
+- Verified in Rex (build 2338): unfocused background blocks do not update the client's OS clipboard via OSC 52; keeping `arboard` enabled locally ensures reliable copy regardless of focus, while OSC 52 serves focused/remote sessions.

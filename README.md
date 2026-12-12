@@ -20,7 +20,7 @@ Options: `--target working|branch`, `--base <ref>`, `-u/--include-uncommitted`, 
 ## Workflow
 
 1. **File list** — status, `+/-`, annotation count, ✓ viewed. Lock / snapshot / generated files are hidden by default (`f` filter panel, `t` toggles tests).
-2. **File diff** (`Enter`) — `s` inline ↔ side-by-side, `F` hunks ↔ full file, `Enter` on `⋯` expands a gap, `]`/`[` next/prev file, `w` ignore whitespace.
+2. **File diff** (`Enter`) — `s` inline ↔ side-by-side, `F` hunks ↔ full file, `Enter` on `⋯` expands a gap, `]`/`[` next/prev file, `H`/`L`/`0` horizontal scroll, `w` ignore whitespace, `m` switch Review Target.
 3. **Annotate** — `a` on a line, `V`…`a` for a range, `A` for the whole file. `Ctrl-S` saves, `Ctrl-E` opens `$EDITOR`.
 4. **Hand back** — `Y` copies all Draft annotations as numbered Markdown (OSC 52 + system clipboard); inside Rex, `P` pastes them into the agent's block (auto-detected), `Ctrl-P` also presses Enter.
 5. **Re-review** — when the agent edits files, the status bar shows `● changes detected`; `R` reloads, marks annotations whose code changed as *outdated*, and clears ✓ viewed on changed files.

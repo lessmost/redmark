@@ -202,3 +202,63 @@ fn viewed_mark_and_outdated_after_change() {
     assert!(app.outdated.contains(&id));
     assert!(app.changed_since_load.contains("README.md"));
 }
+
+#[test]
+fn horizontal_scroll_shifts_long_lines() {
+    let (d, mut app) = setup();
+    let long = format!("{}TAIL_MARKER\n", "x".repeat(150));
+    write(d.path(), "README.md", &long);
+    key(&mut app, KeyCode::Char('R'));
+    key(&mut app, KeyCode::Enter); // README.md is first
+    let before = render(&mut app, 100, 10);
+    assert!(!before.contains("TAIL_MARKER"));
+    for _ in 0..10 {
+        key(&mut app, KeyCode::Char('L'));
+    }
+    assert_eq!(app.hscroll, 80);
+    let after = render(&mut app, 100, 10);
+    assert!(after.contains("TAIL_MARKER"), "{after}");
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.hscroll, 0);
+}
+
+#[test]
+fn background_highlight_is_applied_by_generation() {
+    let (_d, mut app) = setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.bg_tx = Some(tx);
+    key(&mut app, KeyCode::Char('j'));
+    key(&mut app, KeyCode::Enter);
+    assert!(app.view.as_ref().unwrap().hl.colors.is_empty());
+    let msg = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let redmark::tui::Msg::Highlighted(gen_id, hl) = msg else {
+        panic!("unexpected msg")
+    };
+    // A stale generation is ignored.
+    app.on_highlighted(
+        gen_id + 100,
+        redmark::tui::highlight::Highlighted::default(),
+    );
+    assert!(app.view.as_ref().unwrap().hl.colors.is_empty());
+    app.on_highlighted(gen_id, hl);
+    assert!(!app.view.as_ref().unwrap().hl.colors.is_empty());
+}
+
+#[test]
+fn cycle_target_switches_store_and_files() {
+    let (d, mut app) = setup();
+    // Commit everything on a feature branch so Branch Changes has content.
+    git(d.path(), &["checkout", "-q", "-b", "feat"]);
+    git(d.path(), &["add", "."]);
+    git(d.path(), &["commit", "-qm", "agent"]);
+    write(d.path(), "extra.txt", "uncommitted\n");
+    key(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.session.label, "Branch Changes: main...feat");
+    assert!(app.session.files.iter().all(|f| f.path != "extra.txt"));
+    key(&mut app, KeyCode::Char('m'));
+    assert!(app.session.label.ends_with("+ uncommitted"));
+    assert!(app.session.files.iter().any(|f| f.path == "extra.txt"));
+    key(&mut app, KeyCode::Char('m'));
+    assert!(app.session.label.starts_with("Working Changes"));
+    assert!(app.store.path().ends_with("working.json"));
+}

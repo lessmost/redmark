@@ -129,13 +129,18 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.screen == Screen::FileDiff {
         let mode = format!(
-            " {} · {}{}{} ",
+            " {} · {}{}{}{} ",
             match app.effective_layout() {
                 Layout::Inline => "inline",
                 Layout::Split => "split",
             },
             if app.full_file { "full" } else { "hunks" },
             if app.ignore_ws { " · -w" } else { "" },
+            if app.hscroll > 0 {
+                format!(" · →{}", app.hscroll)
+            } else {
+                String::new()
+            },
             if app.effective_layout() == Layout::Split {
                 if app.side == Side::Old {
                     " · ◀old"
@@ -276,7 +281,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
                             Style::default().fg(Color::Red),
                         ));
                     }
-                    if let Some(c) = app.categorizer.categorize(&fc.path) {
+                    if let Some(c) = app.file_cats.get(*i).and_then(|c| c.as_deref()) {
                         spans.push(Span::styled(format!("  [{c}]"), Style::default().fg(DIM)));
                     }
                 }
@@ -307,6 +312,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     let height = area.height as usize;
     let layout = app.effective_layout();
     let side_pref = app.side;
+    let hs = app.hscroll;
     let Some(v) = app.view.as_mut() else { return };
     if v.diff.binary || v.diff.too_large {
         let fc = &app.session.files[v.file_idx];
@@ -379,7 +385,10 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                 let l = &v.diff.lines[*i];
                 let mut spans = gutter_inline(l, numw, mark_bg);
                 spans.push(ann_marker(&marks, l));
-                spans.extend(code_spans(l, v.hl.colors.get(i), v.words.get(i)));
+                spans.extend(skip_cols(
+                    code_spans(l, v.hl.colors.get(i), v.words.get(i)),
+                    hs,
+                ));
                 Line::from(spans)
             }
             Row::Pair(o, n) => {
@@ -394,6 +403,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                         mark_bg.filter(|_| side_pref == Side::Old || in_sel),
                         &v.hl.colors,
                         &v.words,
+                        hs,
                         &marks,
                     );
                     spans.push(Span::styled("│", Style::default().fg(GUTTER)));
@@ -406,6 +416,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                         mark_bg.filter(|_| side_pref == Side::New || in_sel),
                         &v.hl.colors,
                         &v.words,
+                        hs,
                         &marks,
                     ));
                     Line::from(spans)
@@ -415,7 +426,10 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     let l = &v.diff.lines[i];
                     let mut spans = gutter_inline(l, numw, mark_bg);
                     spans.push(ann_marker(&marks, l));
-                    spans.extend(code_spans(l, v.hl.colors.get(&i), v.words.get(&i)));
+                    spans.extend(skip_cols(
+                        code_spans(l, v.hl.colors.get(&i), v.words.get(&i)),
+                        hs,
+                    ));
                     Line::from(spans)
                 }
             }
@@ -548,6 +562,7 @@ fn split_half(
     mark_bg: Option<Color>,
     colors: &std::collections::HashMap<usize, LineColors>,
     words: &std::collections::HashMap<usize, Vec<std::ops::Range<usize>>>,
+    hs: usize,
     marks: &std::collections::HashSet<(Side, u32)>,
 ) -> Vec<Span<'static>> {
     let gutter_style = Style::default()
@@ -569,9 +584,37 @@ fn split_half(
         ann_marker(marks, l),
     ];
     let body_w = width.saturating_sub(numw + 2);
-    let code = code_spans(l, colors.get(&i), words.get(&i));
+    let code = skip_cols(code_spans(l, colors.get(&i), words.get(&i)), hs);
     spans.extend(clip(code, body_w));
     spans
+}
+
+/// Drop the first `n` display columns (horizontal scroll).
+fn skip_cols(spans: Vec<Span<'static>>, n: usize) -> Vec<Span<'static>> {
+    use unicode_width::UnicodeWidthChar;
+    if n == 0 {
+        return spans;
+    }
+    let mut skipped = 0;
+    let mut out = Vec::new();
+    for s in spans {
+        if skipped >= n {
+            out.push(s);
+            continue;
+        }
+        let mut rest = String::new();
+        for ch in s.content.chars() {
+            if skipped < n {
+                skipped += ch.width().unwrap_or(0);
+            } else {
+                rest.push(ch);
+            }
+        }
+        if !rest.is_empty() {
+            out.push(Span::styled(rest, s.style));
+        }
+    }
+    out
 }
 
 /// Clip spans to exactly `width` display columns (pad with spaces).
@@ -917,6 +960,7 @@ const HELP: &[&str] = &[
     "  n/N      next / prev annot.    z     fold annotation bodies",
     "  C        annotation list       v     toggle viewed",
     "  R        reload                Esc/q back",
+    "  m        switch target         H/L 0 scroll long lines left/right/reset",
     "  y / Y    copy current / all Draft   ?  help   ^c quit",
     "  Annotation list (C): space select · Enter jump · y/p use selection",
 ];
