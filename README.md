@@ -33,20 +33,20 @@ Optional environment variables:
 ```bash
 # Install a specific version or custom directory (default: ~/.local/bin)
 curl -fsSL https://raw.githubusercontent.com/lessmost/redmark/main/install.sh \
-  | REDMARK_VERSION=v0.1.0 REDMARK_INSTALL_DIR=/usr/local/bin sh
+  | REDMARK_VERSION=v0.2.0 REDMARK_INSTALL_DIR=/usr/local/bin sh
 ```
 
 Or download manually from [GitHub Releases](https://github.com/lessmost/redmark/releases) (`aarch64`/`x86_64` for macOS and Linux):
 
 ```bash
-tar -xzf redmark-v0.1.0-aarch64-apple-darwin.tar.gz
-mv redmark-v0.1.0-aarch64-apple-darwin/redmark ~/.local/bin/
+tar -xzf redmark-v0.2.0-aarch64-apple-darwin.tar.gz
+mv redmark-v0.2.0-aarch64-apple-darwin/redmark ~/.local/bin/
 ```
 
 ### From Source (Cargo)
 
 ```bash
-cargo install --git https://github.com/lessmost/redmark
+cargo install --git https://github.com/lessmost/redmark --tag v0.2.0 --locked
 ```
 
 Or from a local clone:
