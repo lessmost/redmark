@@ -1,14 +1,125 @@
-//! Review Feedback: the agent-readable Markdown export of annotations.
+//! Review Feedback: ordered annotations for delivery and read-only exports.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::annotation::{Anchor, Annotation};
+use serde::Serialize;
+
+use crate::annotation::{Anchor, AnnState, Annotation, Store};
 use crate::model::Side;
+use crate::session::Session;
+use crate::target::Right;
 
 pub const DEFAULT_TEMPLATE: &str = "Please address the following review comments on the current changes\n({target}, {count} comments):";
 const MAX_SNAPSHOT: usize = 15;
 
+/// Globals first, then diff order, then other paths alphabetically. Browsing
+/// filters and path scopes never change session-wide delivery order.
+pub fn ordered<'a>(session: &Session, store: &'a Store) -> Vec<&'a Annotation> {
+    let order: HashMap<_, _> = session
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.as_str(), i + 1))
+        .collect();
+    let mut anns: Vec<_> = store.data.annotations.iter().collect();
+    anns.sort_by_key(|a| {
+        let file = if a.anchor == Anchor::Global {
+            0
+        } else {
+            order.get(a.path.as_str()).copied().unwrap_or(usize::MAX)
+        };
+        (file, a.path.as_str(), a.sort_key(), a.id)
+    });
+    anns
+}
+
+pub fn render_json(
+    session: &Session,
+    anns: &[&Annotation],
+    outdated: &HashSet<u64>,
+) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        id: u64,
+        path: Option<&'a str>,
+        #[serde(flatten)]
+        anchor: &'a Anchor,
+        comment: &'a str,
+        state: AnnState,
+        outdated: bool,
+    }
+    #[derive(Serialize)]
+    struct Export<'a> {
+        session: &'a str,
+        source: &'a str,
+        annotations: Vec<Entry<'a>>,
+    }
+    let annotations = anns
+        .iter()
+        .map(|a| Entry {
+            id: a.id,
+            path: (a.anchor != Anchor::Global).then_some(a.path.as_str()),
+            anchor: &a.anchor,
+            comment: &a.body,
+            state: a.state,
+            outdated: outdated.contains(&a.id),
+        })
+        .collect();
+    serde_json::to_string_pretty(&Export {
+        session: &session.identity,
+        source: match &session.resolved.right {
+            Right::Worktree => "working tree",
+            Right::Rev(sha) => sha,
+        },
+        annotations,
+    })
+}
+
+/// When a review includes untouched files the comparison alone can be misleading
+/// (for example, `main...main`). Name the branch and the source being read.
+pub fn render_review(
+    session: &Session,
+    anns: &[&Annotation],
+    template: Option<&str>,
+    show_states: bool,
+) -> String {
+    if session.files.is_empty()
+        || anns
+            .iter()
+            .any(|a| a.anchor != Anchor::Global && session.find(&a.path).is_none())
+    {
+        let name = session
+            .identity
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&session.identity);
+        let source = match &session.resolved.right {
+            Right::Worktree => format!("{name} · working tree"),
+            Right::Rev(sha) if name == sha => sha.clone(),
+            Right::Rev(sha) => format!("{name} @ {sha}"),
+        };
+        return render_markdown(
+            &source,
+            anns,
+            template.or(Some(
+                "Please address these review comments on {target} ({count}):",
+            )),
+            show_states,
+        );
+    }
+    render_markdown(&session.label, anns, template, show_states)
+}
+
 pub fn render(target_label: &str, anns: &[&Annotation], template: Option<&str>) -> String {
+    render_markdown(target_label, anns, template, false)
+}
+
+pub fn render_markdown(
+    target_label: &str,
+    anns: &[&Annotation],
+    template: Option<&str>,
+    show_states: bool,
+) -> String {
     let mut out = template
         .unwrap_or(DEFAULT_TEMPLATE)
         .replace("{target}", target_label)
@@ -17,7 +128,11 @@ pub fn render(target_label: &str, anns: &[&Annotation], template: Option<&str>) 
     for (i, a) in anns.iter().enumerate() {
         let n = i + 1;
         let pad = " ".repeat(n.to_string().len() + 2);
-        let _ = writeln!(out, "{n}. {}", location(a));
+        let _ = write!(out, "{n}. {}", location(a));
+        if show_states {
+            let _ = write!(out, " [{:?}]", a.state);
+        }
+        out.push('\n');
         if let Anchor::Line { snapshot, .. } = &a.anchor {
             let _ = writeln!(out, "{pad}```{}", lang_for(&a.path));
             for line in truncate(snapshot) {

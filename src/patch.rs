@@ -38,7 +38,14 @@ pub fn load_file_diff(
         o.stdout
     } else {
         let revs = target.diff_args();
-        let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff", "-M", FULL_CONTEXT];
+        let mut args: Vec<&str> = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "-M",
+            FULL_CONTEXT,
+        ];
         if ignore_ws {
             args.push("-w");
         }

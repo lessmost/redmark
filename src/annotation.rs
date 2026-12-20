@@ -83,34 +83,75 @@ pub fn now() -> u64 {
 pub struct StoreData {
     pub version: u32,
     pub next_id: u64,
+    /// Baseline for the next source transition, independent of the diff base.
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    /// Tracked moves already applied before the next commit, by original path.
+    #[serde(default)]
+    pub worktree_renames: BTreeMap<String, String>,
     pub annotations: Vec<Annotation>,
     /// path → sha256 of the right-side content when marked Viewed.
     #[serde(default)]
     pub viewed: BTreeMap<String, String>,
+    #[serde(default)]
+    pub code_viewed: BTreeMap<String, String>,
 }
 
 pub struct Store {
     path: PathBuf,
+    writer: Option<std::fs::File>,
     pub data: StoreData,
 }
 
 impl Store {
-    pub fn file_path(git_dir: &Path, target_key: &str) -> PathBuf {
-        git_dir.join("redmark").join(format!("{target_key}.json"))
+    pub fn file_path(git_dir: &Path, identity: &str) -> PathBuf {
+        // Full ref names can contain slashes, Unicode and case-sensitive components.
+        let key = content_hash(identity.as_bytes());
+        git_dir
+            .join("redmark/v2/sessions")
+            .join(format!("{key}.json"))
     }
 
+    /// Lock a stable sibling before reading. Atomic replacement changes the JSON inode.
     pub fn load(path: PathBuf) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        match lock.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "review session already open in another Redmark instance. Use Tab there to switch views or close it first."
+            ),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut store = Self::snapshot(path)?;
+        store.writer = Some(lock);
+        Ok(store)
+    }
+
+    /// Exports see the last complete save and never create directories or lock files.
+    pub fn snapshot(path: PathBuf) -> Result<Self> {
         let data = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| format!("corrupt annotation store {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreData {
-                version: 1,
+                version: 2,
                 next_id: 1,
                 ..Default::default()
             },
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { path, data })
+        Ok(Self {
+            path,
+            data,
+            writer: None,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -119,12 +160,11 @@ impl Store {
 
     /// Atomic write: temp file + rename.
     pub fn save(&self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.data)?)?;
-        std::fs::rename(&tmp, &self.path)?;
+        anyhow::ensure!(self.writer.is_some(), "read-only review snapshot");
+        let dir = self.path.parent().context("missing store directory")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut tmp, &self.data)?;
+        tmp.persist(&self.path)?;
         Ok(())
     }
 
@@ -174,29 +214,25 @@ impl Store {
         }
     }
 
-    /// Move annotations and viewed marks kept under a renamed file's old path
-    /// to its new path. Returns `true` when anything moved.
-    pub fn follow_renames(&mut self, files: &[crate::model::FileChange]) -> bool {
-        let mut moved = false;
-        for f in files {
-            let Some(old) = &f.old_path else { continue };
-            if old == &f.path {
-                continue;
-            }
-            for a in &mut self.data.annotations {
-                if a.path == *old {
-                    a.path = f.path.clone();
-                    moved = true;
-                }
-            }
-            if !self.data.viewed.contains_key(&f.path)
-                && let Some(hash) = self.data.viewed.remove(old)
-            {
-                self.data.viewed.insert(f.path.clone(), hash);
-                moved = true;
+    /// Apply a source transition simultaneously: a → b and b → c are separate files.
+    pub fn follow_renames(&mut self, moves: &BTreeMap<String, String>) {
+        if moves.is_empty() {
+            return;
+        }
+        for a in &mut self.data.annotations {
+            if let Some(path) = moves.get(&a.path) {
+                a.path.clone_from(path);
             }
         }
-        moved
+        for marks in [&mut self.data.viewed, &mut self.data.code_viewed] {
+            let moved: Vec<_> = moves
+                .iter()
+                .filter_map(|(old, new)| marks.remove(old).map(|hash| (new, hash)))
+                .collect();
+            for (new, hash) in moved {
+                marks.entry(new.clone()).or_insert(hash);
+            }
+        }
     }
 }
 
@@ -243,14 +279,16 @@ mod tests {
         );
         s.data.viewed.insert("a.rs".into(), "h".into());
         s.save().unwrap();
-        let s2 = Store::load(p).unwrap();
+        assert!(Store::load(p.clone()).is_err());
+        let s2 = Store::snapshot(p).unwrap();
+        assert!(s2.save().is_err());
         assert_eq!(s2.data, s.data);
         assert_eq!(s2.get(id).unwrap().state, AnnState::Draft);
     }
 
     #[test]
     fn outdated_detection() {
-        let mut s = Store::load(PathBuf::from("/nonexistent/x.json")).unwrap();
+        let mut s = Store::snapshot(PathBuf::from("/nonexistent/x.json")).unwrap();
         let id = s.add(
             "a.rs",
             Anchor::Line {
@@ -270,7 +308,7 @@ mod tests {
 
     #[test]
     fn mark_sent_keeps_resolved() {
-        let mut s = Store::load(PathBuf::from("/nonexistent/x.json")).unwrap();
+        let mut s = Store::snapshot(PathBuf::from("/nonexistent/x.json")).unwrap();
         let a = s.add("a", Anchor::File, "x".into());
         let b = s.add("b", Anchor::File, "y".into());
         s.get_mut(b).unwrap().state = AnnState::Resolved;
@@ -281,19 +319,10 @@ mod tests {
 
     #[test]
     fn follow_renames_moves_annotations_and_viewed() {
-        let mut s = Store::load(PathBuf::from("/nonexistent/x.json")).unwrap();
+        let mut s = Store::snapshot(PathBuf::from("/nonexistent/x.json")).unwrap();
         let id = s.add("old.rs", Anchor::File, "note".into());
         s.data.viewed.insert("old.rs".into(), "hash1".into());
-        let files = vec![crate::model::FileChange {
-            path: "new.rs".into(),
-            old_path: Some("old.rs".into()),
-            status: crate::model::Status::Renamed,
-            added: 0,
-            removed: 0,
-            binary: false,
-            untracked: false,
-        }];
-        assert!(s.follow_renames(&files));
+        s.follow_renames(&BTreeMap::from([("old.rs".into(), "new.rs".into())]));
         assert_eq!(s.get(id).unwrap().path, "new.rs");
         assert!(!s.data.viewed.contains_key("old.rs"));
         assert_eq!(

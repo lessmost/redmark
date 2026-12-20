@@ -156,7 +156,7 @@ impl Git {
         let revs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
 
         let mut ns = base.clone();
-        ns.push("--name-status");
+        ns.push("--raw");
         ns.extend(&revs);
         let name_status = self.run(&ns)?;
 
@@ -166,9 +166,12 @@ impl Git {
         let numstat = self.run(&num)?;
 
         let mut files = parse_name_status(&name_status);
-        let stats = parse_numstat(&numstat);
+        let stats: std::collections::HashMap<_, _> = parse_numstat(&numstat)
+            .into_iter()
+            .map(|s| (s.path.clone(), s))
+            .collect();
         for f in &mut files {
-            if let Some(s) = stats.iter().find(|s| s.path == f.path) {
+            if let Some(s) = stats.get(&f.path) {
                 f.added = s.added.unwrap_or(0);
                 f.removed = s.removed.unwrap_or(0);
                 f.binary = s.added.is_none();
@@ -189,7 +192,16 @@ pub fn parse_name_status(buf: &[u8]) -> Vec<FileChange> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < parts.len() {
-        let code = parts[i];
+        // --raw -z has the same path records as --name-status -z, with modes
+        // and object IDs before the status letter.
+        let mut fields = parts[i].trim_start_matches(':').split_ascii_whitespace();
+        let modes = if parts[i].starts_with(':') {
+            let mut mode = || u32::from_str_radix(fields.next()?, 8).ok();
+            mode().zip(mode())
+        } else {
+            None
+        };
+        let code = parts[i].split_ascii_whitespace().next_back().unwrap_or("");
         let kind = code.chars().next().unwrap_or('M');
         match kind {
             'R' | 'C' => {
@@ -206,6 +218,7 @@ pub fn parse_name_status(buf: &[u8]) -> Vec<FileChange> {
                     removed: 0,
                     binary: false,
                     untracked: false,
+                    modes,
                 });
                 i += 3;
             }
@@ -224,6 +237,7 @@ pub fn parse_name_status(buf: &[u8]) -> Vec<FileChange> {
                     removed: 0,
                     binary: false,
                     untracked: false,
+                    modes,
                 });
                 i += 2;
             }

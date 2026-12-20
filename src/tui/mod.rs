@@ -1,11 +1,14 @@
 //! Terminal UI.
 
 pub mod app;
+mod code;
 pub mod highlight;
 pub mod rows;
+pub mod search;
 pub mod termprobe;
 pub mod theme;
 pub mod view;
+mod worker;
 
 use std::io::Write;
 use std::sync::mpsc;
@@ -39,8 +42,10 @@ fn event_loop(
     rx: &mpsc::Receiver<Msg>,
 ) -> Result<()> {
     loop {
+        search::poll(app);
+        app.poll_preview();
         terminal.draw(|f| view::draw(f, app))?;
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(Duration::from_millis(60))? {
             match event::read()? {
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     if let Some(action) = app.on_key(k) {

@@ -13,6 +13,7 @@ use syntect::parsing::SyntaxSet;
 use crate::model::{FileDiff, LineKind, Side};
 use crate::tui::rows::change_pairs;
 use crate::tui::theme::{SyntaxMode, rgb_to_ansi};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_HIGHLIGHT_BYTES: usize = 1024 * 1024;
 const MAX_WORD_DIFF_LEN: usize = 1000;
@@ -50,11 +51,31 @@ pub struct Highlighted {
     pub colors: HashMap<usize, LineColors>,
 }
 
+pub fn eligible(diff: &FileDiff) -> bool {
+    !diff.binary
+        && !diff.too_large
+        && diff
+            .source_bytes
+            .unwrap_or_else(|| diff.lines.iter().map(|l| l.text.len() + 1).sum())
+            <= MAX_HIGHLIGHT_BYTES
+}
+
 pub fn highlight(path: &str, diff: &FileDiff, mode: SyntaxMode) -> Highlighted {
+    highlight_cancellable(path, diff, mode, &AtomicBool::new(false)).unwrap_or_default()
+}
+
+pub(super) fn highlight_cancellable(
+    path: &str,
+    diff: &FileDiff,
+    mode: SyntaxMode,
+    cancelled: &AtomicBool,
+) -> Option<Highlighted> {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut out = Highlighted::default();
-    let size: usize = diff.lines.iter().map(|l| l.text.len() + 1).sum();
-    if size > MAX_HIGHLIGHT_BYTES || diff.binary || diff.too_large {
-        return out;
+    if !eligible(diff) {
+        return Some(out);
     }
     let ss = syntaxes();
     let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -63,17 +84,16 @@ pub fn highlight(path: &str, diff: &FileDiff, mode: SyntaxMode) -> Highlighted {
         .find_syntax_by_extension(ext)
         .or_else(|| ss.find_syntax_by_extension(fname))
     else {
-        return out;
+        return Some(out);
     };
     let st = syntect_theme(mode);
     for side in [Side::Old, Side::New] {
         let mut h = HighlightLines::new(syntax, st);
         for (i, l) in diff.lines.iter().enumerate() {
-            let on_side = match side {
-                Side::Old => l.kind != LineKind::Add,
-                Side::New => l.kind != LineKind::Del,
-            };
-            if !on_side {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            if l.line_no(side).is_none() {
                 continue;
             }
             let line = format!("{}\n", l.text);
@@ -101,7 +121,7 @@ pub fn highlight(path: &str, diff: &FileDiff, mode: SyntaxMode) -> Highlighted {
             out.colors.insert(i, runs);
         }
     }
-    out
+    Some(out)
 }
 
 /// Changed byte ranges per diff line for paired modified lines.
@@ -266,6 +286,14 @@ mod tests {
     fn dissimilar_lines_skip_word_diff() {
         let d = parse_patch(b"@@ -1 +1 @@\n-alpha beta gamma\n+completely different text here\n");
         assert!(word_diff(&d).is_empty());
+    }
+
+    #[test]
+    fn cancelled_highlight_produces_no_result() {
+        let d = parse_patch(b"@@ -1 +1 @@\n-old\n+new\n");
+        assert!(
+            highlight_cancellable("x.rs", &d, SyntaxMode::Ansi, &AtomicBool::new(true)).is_none()
+        );
     }
 
     #[test]

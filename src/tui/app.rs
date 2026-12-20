@@ -7,14 +7,14 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui_textarea::TextArea;
 
-use crate::annotation::{Anchor, AnnState, Annotation, Store, content_hash};
+use super::{code::Browser, search};
+use crate::annotation::{Anchor, AnnState, Annotation, Store};
 use crate::category::{Categorizer, FileFilter};
 use crate::config::Config;
 use crate::feedback;
-use crate::model::{FileDiff, LineKind, Side, Status};
+use crate::model::{FileDiff, LineKind, Side};
 use crate::rex::{Candidate, Resolution, RexCli};
 use crate::session::Session;
-use crate::target::Right;
 use crate::tui::highlight::{self, Highlighted};
 use crate::tui::rows::{self, Anchorage, Layout, Row, RowOptions};
 use crate::tui::theme::{self, Theme};
@@ -85,6 +85,10 @@ pub enum ListRow {
 }
 
 pub struct App {
+    pub code: Browser,
+    pub search: search::Search,
+    pub scoped_annotations: bool,
+    pub ann_return: Screen,
     pub session: Session,
     pub cfg: Config,
     pub categorizer: Categorizer,
@@ -115,6 +119,7 @@ pub struct App {
     pub changed_since_load: HashSet<String>,
     signatures: HashMap<String, String>,
     pub changes_pending: bool,
+    pub(super) checkout_changed: bool,
     pub message: Option<(String, Instant)>,
     pub quit: bool,
     /// Category of each file in `session.files` (cached; recomputed on load).
@@ -129,6 +134,8 @@ pub struct App {
     /// Terminal theme (upgraded with probed RGB tints when the terminal replies).
     pub terminal_theme: Theme,
     hl_counter: u64,
+    pub(super) highlights: super::worker::Latest,
+    pub(super) queries: super::worker::Latest,
     /// Last drawn body height / width, for paging and layout defaults.
     pub viewport: (u16, u16),
 }
@@ -153,6 +160,10 @@ impl App {
         let categorizer = Categorizer::new(&cfg)?;
         let filter = FileFilter::from_config(&cfg);
         let mut app = Self {
+            code: Browser::default(),
+            search: search::Search::default(),
+            scoped_annotations: false,
+            ann_return: Screen::FileList,
             session,
             cfg,
             categorizer,
@@ -180,6 +191,7 @@ impl App {
             changed_since_load: HashSet::new(),
             signatures: HashMap::new(),
             changes_pending: false,
+            checkout_changed: false,
             message: None,
             quit: false,
             file_cats: Vec::new(),
@@ -189,12 +201,12 @@ impl App {
             theme,
             terminal_theme: theme::TERMINAL,
             hl_counter: 0,
+            highlights: Default::default(),
+            queries: Default::default(),
             viewport: (40, 120),
         };
         app.recategorize();
-        if app.store.follow_renames(&app.session.files) {
-            app.save_store();
-        }
+        app.align_store(None)?;
         app.signatures = app.compute_signatures();
         app.refresh_viewed();
         app.recompute_outdated();
@@ -204,6 +216,9 @@ impl App {
     // ---------- derived state ----------
 
     pub fn effective_layout(&self) -> Layout {
+        if self.code.active {
+            return Layout::Inline;
+        }
         self.layout.unwrap_or(if self.viewport.1 >= 140 {
             Layout::Split
         } else {
@@ -212,30 +227,42 @@ impl App {
     }
 
     pub fn sidebar_on(&self) -> bool {
-        self.sidebar.unwrap_or(self.viewport.1 >= 160)
+        self.sidebar
+            .unwrap_or(self.code.active || self.viewport.1 >= 160)
     }
 
     pub fn is_viewed(&self, path: &str) -> bool {
-        self.store.data.viewed.contains_key(path)
+        if self.code.active {
+            self.store.data.code_viewed.contains_key(path)
+        } else {
+            self.store.data.viewed.contains_key(path)
+        }
     }
 
     pub fn visible_files(&self) -> Vec<usize> {
-        (0..self.session.files.len())
+        (0..self.files().len())
             .filter(|&i| {
-                let p = &self.session.files[i].path;
+                let p = &self.files()[i].path;
                 let cat = self.file_cats.get(i).and_then(|c| c.as_deref());
-                !self.filter.hides(cat, self.is_viewed(p))
+                crate::session::in_scope(p, &self.session.scopes)
+                    && !self.filter.hides(cat, self.is_viewed(p))
             })
             .collect()
     }
 
-    fn recategorize(&mut self) {
-        let paths: Vec<&str> = self.session.files.iter().map(|f| f.path.as_str()).collect();
-        self.categorizer
-            .load_generated_attrs(&self.session.git, &paths);
-        self.file_cats = self
-            .session
-            .files
+    pub(super) fn recategorize(&mut self) {
+        let files = if self.code.active {
+            &self.code.files
+        } else {
+            &self.session.files
+        };
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        self.categorizer.load_generated_attrs(
+            &self.session.git,
+            &self.session.resolved.right,
+            &paths,
+        );
+        self.file_cats = files
             .iter()
             .map(|f| self.categorizer.categorize(&f.path).map(String::from))
             .collect();
@@ -247,6 +274,7 @@ impl App {
         let base = match &self.session.target {
             ReviewTarget::Branch { base, .. } => Some(base.clone()),
             ReviewTarget::Working => self.session.git.default_base(),
+            _ => None,
         };
         let next = match &self.session.target {
             ReviewTarget::Working => base.map(|base| ReviewTarget::Branch {
@@ -261,20 +289,35 @@ impl App {
                 include_uncommitted: true,
             }),
             ReviewTarget::Branch { .. } => Some(ReviewTarget::Working),
+            _ => {
+                self.set_message("comparison fixed for this revision");
+                return;
+            }
         };
         let Some(next) = next else {
             self.set_message("no default branch found; start with --base <ref>");
             return;
         };
         let git = self.session.git.clone();
-        let loaded = Session::load(git.clone(), next, self.ignore_ws).and_then(|s| {
-            let path = Store::file_path(&git.git_dir()?, &s.target.key());
-            Ok((s, Store::load(path)?))
+        let loaded = Session::load(git, next, self.ignore_ws).and_then(|session| {
+            let store = if session.identity != self.session.identity {
+                let path = Store::file_path(&session.git.git_dir()?, &session.identity);
+                Some(Store::load(path)?)
+            } else {
+                None
+            };
+            Ok((session, store))
         });
         match loaded {
-            Ok((session, store)) => {
+            Ok((mut session, store)) => {
+                if let Some(store) = store {
+                    self.store = store;
+                }
+                session.scopes = self.session.scopes.clone();
+                self.highlights.cancel();
+                self.code = Browser::default();
+                self.search = search::Search::default();
                 self.session = session;
-                self.store = store;
                 self.view = None;
                 self.screen = Screen::FileList;
                 self.list_cursor = 0;
@@ -283,26 +326,34 @@ impl App {
                 self.ann_selected.clear();
                 self.changed_since_load.clear();
                 self.changes_pending = false;
+                self.checkout_changed = false;
                 self.recategorize();
-                if self.store.follow_renames(&self.session.files) {
-                    self.save_store();
-                }
+                let alignment = self.align_store(None);
                 self.signatures = self.compute_signatures();
                 self.refresh_viewed();
                 self.recompute_outdated();
                 self.clamp_list();
-                let label = self.session.label.clone();
-                self.set_message(format!("now reviewing {label}"));
+                match alignment {
+                    Ok(()) => self.set_message(format!("now reviewing {}", self.session.label)),
+                    Err(e) => self.set_message(format!("cannot follow renames: {e}")),
+                }
             }
             Err(e) => self.set_message(format!("cannot switch: {e}")),
         }
     }
 
     pub fn hidden_count(&self) -> usize {
-        self.session.files.len() - self.visible_files().len()
+        if self.code.active {
+            self.code.hidden
+        } else {
+            self.files().len() - self.visible_files().len()
+        }
     }
 
-    pub fn list_rows(&self) -> Vec<ListRow> {
+    pub fn list_rows(&self) -> std::rc::Rc<[ListRow]> {
+        if self.code.active {
+            return self.code.rows.clone();
+        }
         let vis = self.visible_files();
         if !self.tree {
             return vis.into_iter().map(|i| ListRow::File(i, 0)).collect();
@@ -310,7 +361,7 @@ impl App {
         let mut out = Vec::new();
         let mut cur_dirs: Vec<String> = Vec::new();
         for i in vis {
-            let path = &self.session.files[i].path;
+            let path = &self.files()[i].path;
             let parts: Vec<&str> = path.split('/').collect();
             let dirs = &parts[..parts.len() - 1];
             let common = cur_dirs
@@ -325,7 +376,7 @@ impl App {
             }
             out.push(ListRow::File(i, dirs.len()));
         }
-        out
+        out.into()
     }
 
     pub fn annotation_count(&self, path: &str) -> usize {
@@ -340,6 +391,9 @@ impl App {
     }
 
     pub fn current_message(&self) -> Option<&str> {
+        if self.checkout_changed {
+            return Some("Checkout changed. Restore it and press R, or reopen Redmark");
+        }
         self.message
             .as_ref()
             .filter(|(_, t)| t.elapsed() < MSG_TTL)
@@ -348,39 +402,14 @@ impl App {
 
     /// Annotations ordered by file order then position.
     pub fn ordered_annotations(&self) -> Vec<&Annotation> {
-        let order: HashMap<&str, usize> = self
-            .session
-            .files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.path.as_str(), i))
-            .collect();
-        let mut v: Vec<&Annotation> = self.store.data.annotations.iter().collect();
-        v.sort_by_key(|a| {
-            let file_ord = if a.anchor == Anchor::Global {
-                0
-            } else {
-                order
-                    .get(a.path.as_str())
-                    .map(|i| i + 1)
-                    .unwrap_or(usize::MAX)
-            };
-            (file_ord, a.path.clone(), a.sort_key(), a.id)
-        });
-        v
+        let mut annotations = feedback::ordered(&self.session, &self.store);
+        if self.scoped_annotations && self.screen == Screen::AnnotationList {
+            annotations.retain(|a| crate::session::in_scope(&a.path, &self.session.scopes));
+        }
+        annotations
     }
 
     // ---------- loading ----------
-
-    fn right_content(&self, path: &str, status: Status) -> Option<Vec<u8>> {
-        if status == Status::Deleted {
-            return Some(b"<deleted>".to_vec());
-        }
-        match &self.session.resolved.right {
-            Right::Worktree => std::fs::read(self.session.git.root.join(path)).ok(),
-            Right::Rev(r) => self.session.git.show(r, path).ok(),
-        }
-    }
 
     fn compute_signatures(&self) -> HashMap<String, String> {
         let root = &self.session.git.root;
@@ -388,7 +417,12 @@ impl App {
             .files
             .iter()
             .map(|f| {
-                let meta = std::fs::metadata(root.join(&f.path)).ok();
+                let meta = self
+                    .session
+                    .resolved
+                    .includes_worktree()
+                    .then(|| std::fs::symlink_metadata(root.join(&f.path)).ok())
+                    .flatten();
                 let stamp = meta
                     .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
                     .unwrap_or_default();
@@ -405,26 +439,18 @@ impl App {
 
     /// Clear Viewed marks whose content changed.
     pub fn refresh_viewed(&mut self) {
-        let entries: Vec<(String, String)> = self
-            .store
-            .data
-            .viewed
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let mut changed = false;
-        for (path, hash) in entries {
-            let still = self
-                .session
-                .files
-                .iter()
-                .find(|f| f.path == path)
-                .and_then(|f| self.right_content(&f.path, f.status))
-                .map(|b| content_hash(&b) == hash)
-                .unwrap_or(false);
-            if !still {
-                self.store.data.viewed.remove(&path);
-                changed = true;
+        for (code, marks) in [
+            (false, &mut self.store.data.viewed),
+            (true, &mut self.store.data.code_viewed),
+        ] {
+            let paths: Vec<_> = marks.keys().cloned().collect();
+            if let Ok(hashes) = self.session.fingerprints(&paths, code) {
+                marks.retain(|p, hash| {
+                    let valid = hashes.get(p) == Some(hash);
+                    changed |= !valid;
+                    valid
+                });
             }
         }
         if changed {
@@ -433,27 +459,7 @@ impl App {
     }
 
     pub fn recompute_outdated(&mut self) {
-        self.outdated.clear();
-        let paths: HashSet<String> = self
-            .store
-            .data
-            .annotations
-            .iter()
-            .map(|a| a.path.clone())
-            .collect();
-        let mut diffs: HashMap<String, Option<FileDiff>> = HashMap::new();
-        for p in paths {
-            let d = self
-                .session
-                .find(&p)
-                .and_then(|i| self.session.file_diff(i, self.ignore_ws).ok());
-            diffs.insert(p, d);
-        }
-        for a in &self.store.data.annotations {
-            if a.is_outdated(diffs.get(&a.path).and_then(|d| d.as_ref())) {
-                self.outdated.insert(a.id);
-            }
-        }
+        self.outdated = crate::session::outdated(&self.session, &self.store);
     }
 
     fn save_store(&mut self) {
@@ -462,26 +468,51 @@ impl App {
         }
     }
 
+    fn align_store(&mut self, current: Option<&mut String>) -> Result<()> {
+        let (moves, dirty) = self.session.align_store(&mut self.store)?;
+        if let Some(path) = current
+            && let Some(dest) = moves.get(path)
+        {
+            path.clone_from(dest);
+        }
+        if dirty && self.store.path().exists() {
+            self.store.save()?;
+        }
+        Ok(())
+    }
+
     pub fn reload(&mut self) {
-        let keep_path = self
-            .view
-            .as_ref()
-            .map(|v| self.session.files[v.file_idx].path.clone());
-        let keep_loc = self.view.as_ref().map(|v| {
-            rows::row_location(
-                &v.diff,
-                &v.rows[v.cursor.min(v.rows.len().saturating_sub(1))],
-                self.side,
-            )
+        let mut keep_path = if self.code.active && self.screen == Screen::FileList {
+            self.selected_file().map(|i| self.files()[i].path.clone())
+        } else {
+            self.view
+                .as_ref()
+                .map(|v| self.files()[v.file_idx].path.clone())
+        };
+        let keep_loc = self.view.as_ref().and_then(|v| {
+            v.rows
+                .get(v.cursor)
+                .map(|r| rows::row_location(&v.diff, r, self.side))
         });
         if let Err(e) = self.session.reload(self.ignore_ws) {
+            self.check_checkout();
             self.set_message(format!("reload failed: {e}"));
             return;
         }
-        self.recategorize();
-        if self.store.follow_renames(&self.session.files) {
-            self.save_store();
+        self.checkout_changed = false;
+        let alignment = self.align_store(keep_path.as_mut());
+        self.search = search::Search::default();
+        self.highlights.cancel();
+        self.view = None;
+        self.code.invalidate();
+        if self.code.active
+            && let Err(e) = self.load_tree()
+        {
+            self.set_message(format!("tree reload failed: {e}"));
+            self.screen = Screen::FileList;
+            return;
         }
+        self.recategorize();
         let new_sigs = self.compute_signatures();
         self.changed_since_load = new_sigs
             .iter()
@@ -494,9 +525,19 @@ impl App {
         self.changes_pending = false;
         let changed = self.changed_since_load.len();
         let hscroll = self.hscroll;
-        match keep_path.and_then(|p| self.session.find(&p)) {
-            Some(idx) if self.screen == Screen::FileDiff => {
+        if self.code.active {
+            self.rebuild_tree();
+        }
+        let saved_screen = self.screen;
+        match keep_path.and_then(|p| self.file_index(&p)) {
+            Some(idx)
+                if self.screen == Screen::FileDiff
+                    || self.code.active
+                    || self.screen == Screen::AnnotationList =>
+            {
                 self.open_file(idx);
+                self.screen = saved_screen;
+                self.sync_list_cursor(idx);
                 self.hscroll = hscroll;
                 if let (Some(v), Some(loc)) = (self.view.as_mut(), keep_loc) {
                     v.cursor = rows::find_location(&v.diff, &v.rows, &loc);
@@ -511,25 +552,33 @@ impl App {
         }
         let n = self.list_rows().len();
         self.list_cursor = self.list_cursor.min(n.saturating_sub(1));
-        self.set_message(format!("reloaded ({changed} changed)"));
+        match alignment {
+            Ok(()) => self.set_message(format!("reloaded ({changed} changed)")),
+            Err(e) => self.set_message(format!("cannot follow renames: {e}")),
+        }
     }
 
-    fn start_highlight(&mut self, path: &str, diff: &FileDiff) -> (Highlighted, u64) {
+    pub(super) fn start_highlight(&mut self, path: &str, diff: &FileDiff) -> (Highlighted, u64) {
+        self.highlights.cancel();
+        if !highlight::eligible(diff) {
+            return (Highlighted::default(), 0);
+        }
         self.hl_counter += 1;
         let hl_gen = self.hl_counter;
         let mode = self.theme.syntax;
         let hl = match &self.bg_tx {
             Some(tx) => {
                 let (tx, p, d) = (tx.clone(), path.to_string(), diff.clone());
-                std::thread::spawn(move || {
-                    let hl = highlight::highlight(&p, &d, mode);
-                    let _ = tx.send(crate::tui::Msg::Highlighted(hl_gen, hl));
+                self.highlights.submit(move |cancelled| {
+                    if let Some(hl) = highlight::highlight_cancellable(&p, &d, mode, cancelled) {
+                        let _ = tx.send(crate::tui::Msg::Highlighted(hl_gen, hl));
+                    }
                 });
                 Highlighted::default()
             }
             None => highlight::highlight(path, diff, mode),
         };
-        (hl, hl_gen)
+        (hl, if self.bg_tx.is_some() { hl_gen } else { 0 })
     }
 
     pub fn set_terminal_theme(&mut self, t: Theme) {
@@ -542,11 +591,14 @@ impl App {
     pub fn set_theme(&mut self, t: Theme) {
         let syntax_changed = self.theme.syntax != t.syntax;
         self.theme = t;
+        if syntax_changed {
+            self.code.clear_cache();
+        }
         if syntax_changed
             && let Some((path, diff)) = self
                 .view
                 .as_ref()
-                .map(|v| (self.session.files[v.file_idx].path.clone(), v.diff.clone()))
+                .map(|v| (self.files()[v.file_idx].path.clone(), v.diff.clone()))
         {
             let (hl, hl_gen) = self.start_highlight(&path, &diff);
             if let Some(v) = self.view.as_mut() {
@@ -561,21 +613,55 @@ impl App {
             && v.hl_gen == gen_id
         {
             v.hl = hl;
+            v.hl_gen = 0;
         }
     }
 
+    // Rejecting a reload alone would leave lazy reads pointed at the new checkout.
+    fn check_checkout(&mut self) -> bool {
+        if self.session.resolved.includes_worktree() {
+            self.checkout_changed = self
+                .session
+                .target
+                .identity(&self.session.git)
+                .as_ref()
+                .ok()
+                != Some(&self.session.identity);
+            if self.checkout_changed {
+                self.code.cancel_preview();
+                self.queries.cancel();
+                self.highlights.cancel();
+                self.changes_pending = true;
+            }
+        }
+        !self.checkout_changed
+    }
+
     pub fn on_fs_change(&mut self) {
-        if self.cfg.auto_reload && self.overlay.is_none() {
+        if self.cfg.auto_reload && self.overlay.is_none() && !self.search.is_modal() {
             self.reload();
         } else {
+            self.check_checkout();
             self.changes_pending = true;
         }
     }
 
     pub fn open_file(&mut self, idx: usize) {
+        if self.code.active {
+            self.open_source(idx);
+            return;
+        }
         let path = self.session.files[idx].path.clone();
+        let fingerprint = self
+            .session
+            .fingerprints(std::slice::from_ref(&path), false)
+            .ok()
+            .and_then(|mut hashes| hashes.remove(&path));
         let diff = match self.session.file_diff(idx, self.ignore_ws) {
-            Ok(d) => d,
+            Ok(mut d) => {
+                d.fingerprint = fingerprint;
+                d
+            }
             Err(e) => {
                 self.set_message(format!("diff failed: {e}"));
                 FileDiff::default()
@@ -584,14 +670,6 @@ impl App {
         let words = highlight::word_diff(&diff);
         let (hl, hl_gen) = self.start_highlight(&path, &diff);
         self.hscroll = 0;
-        // Update outdated flags for this file's annotations.
-        for a in self.store.for_file(&path) {
-            if a.is_outdated(Some(&diff)) {
-                self.outdated.insert(a.id);
-            } else {
-                self.outdated.remove(&a.id);
-            }
-        }
         // Default side: new, unless the file only has an old side.
         if !diff.has_side(Side::New) {
             self.side = Side::Old;
@@ -626,18 +704,21 @@ impl App {
     pub fn rebuild_rows(&mut self, keep: Option<Anchorage>) {
         let layout = self.effective_layout();
         let side = self.side;
+        let Some(idx) = self.view.as_ref().map(|v| v.file_idx) else {
+            return;
+        };
+        let path = self.files()[idx].path.clone();
         let Some(v) = self.view.as_mut() else { return };
         let keep = keep.or_else(|| {
             v.rows
                 .get(v.cursor)
                 .map(|r| rows::row_location(&v.diff, r, side))
         });
-        let path = self.session.files[v.file_idx].path.clone();
         let mut anns: Vec<&Annotation> = self.store.for_file(&path).collect();
         anns.sort_by_key(|a| (a.sort_key(), a.id));
         let opts = RowOptions {
             layout,
-            full_file: self.full_file,
+            full_file: self.code.active || self.full_file,
             expanded: &v.expanded,
             fold_bodies: self.fold_bodies,
         };
@@ -655,7 +736,39 @@ impl App {
         if self.overlay.is_some() {
             return self.on_overlay_key(key);
         }
+        if self.checkout_changed {
+            if self.search.is_modal() {
+                if key.code == KeyCode::Esc {
+                    self.search = search::Search::default();
+                }
+            } else {
+                match key.code {
+                    KeyCode::Char('R') => self.reload(),
+                    KeyCode::Char('q') => self.quit = true,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.quit = true
+                    }
+                    _ => (),
+                }
+            }
+            return None;
+        }
+        if search::handle(self, key) {
+            if self.changes_pending && self.cfg.auto_reload && !self.search.is_modal() {
+                self.reload();
+            }
+            return None;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Tab && self.screen != Screen::AnnotationList {
+            if let Err(e) = self.switch_view() {
+                self.set_message(e.to_string());
+            }
+            return None;
+        }
+        if self.code.active && self.screen != Screen::AnnotationList && self.code_key(key) {
+            return None;
+        }
         // Global keys.
         match key.code {
             KeyCode::Char('c') if ctrl => {
@@ -707,10 +820,13 @@ impl App {
                 return None;
             }
             KeyCode::Char('C') => {
+                if self.screen != Screen::AnnotationList {
+                    self.ann_return = self.screen;
+                }
                 self.screen = Screen::AnnotationList;
                 return None;
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m') if !self.code.active => {
                 self.cycle_target();
                 return None;
             }
@@ -742,7 +858,7 @@ impl App {
                 self.send_ids(ids, self.cfg.rex_submit);
                 return None;
             }
-            KeyCode::Char('p') if ctrl => {
+            KeyCode::Char('s') if ctrl => {
                 let ids = self.draft_ids();
                 self.send_ids(ids, true);
                 return None;
@@ -757,10 +873,16 @@ impl App {
     }
 
     fn clamp_list(&mut self) {
+        if self.code.active {
+            self.rebuild_tree();
+        }
         let rows = self.list_rows();
         self.list_cursor = self.list_cursor.min(rows.len().saturating_sub(1));
         if matches!(rows.get(self.list_cursor), Some(ListRow::Dir(..))) {
             self.move_list(1);
+        }
+        if self.code.active {
+            self.sync_preview();
         }
     }
 
@@ -836,7 +958,7 @@ impl App {
             }
             KeyCode::Char('A') => {
                 if let Some(i) = self.selected_file() {
-                    let path = self.session.files[i].path.clone();
+                    let path = self.files()[i].path.clone();
                     self.open_editor(
                         EditTarget::New {
                             path,
@@ -852,17 +974,30 @@ impl App {
     }
 
     fn toggle_viewed(&mut self, idx: usize) {
-        let f = self.session.files[idx].clone();
-        if self.store.data.viewed.remove(&f.path).is_none() {
-            let hash = self
-                .right_content(&f.path, f.status)
-                .map(|b| content_hash(&b))
-                .unwrap_or_default();
-            self.store.data.viewed.insert(f.path.clone(), hash);
-            self.set_message(format!("viewed: {}", f.path));
+        let path = self.files()[idx].path.clone();
+        let marks = if self.code.active {
+            &mut self.store.data.code_viewed
+        } else {
+            &mut self.store.data.viewed
+        };
+        if marks.remove(&path).is_none() {
+            let hash = match self.view.as_ref().filter(|v| v.file_idx == idx) {
+                Some(v) => v.diff.fingerprint.clone(),
+                None => self
+                    .session
+                    .fingerprints(std::slice::from_ref(&path), self.code.active)
+                    .ok()
+                    .and_then(|mut h| h.remove(&path)),
+            };
+            let Some(hash) = hash else {
+                self.set_message("file unavailable or too large to mark viewed");
+                return;
+            };
+            marks.insert(path.clone(), hash);
+            self.set_message(format!("viewed: {path}"));
         }
         self.save_store();
-        if self.screen == Screen::FileList {
+        if self.screen == Screen::FileList || (self.code.active && self.filter.hide_viewed) {
             self.clamp_list();
         }
     }
@@ -885,7 +1020,10 @@ impl App {
         }
     }
 
-    fn sync_list_cursor(&mut self, file_idx: usize) {
+    pub(super) fn sync_list_cursor(&mut self, file_idx: usize) {
+        if self.code.active {
+            self.reveal_file(file_idx);
+        }
         if let Some(p) = self
             .list_rows()
             .iter()
@@ -899,17 +1037,20 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page = (self.viewport.0 as isize / 2).max(1);
         match key.code {
-            KeyCode::Esc => {
-                let had_sel = self
-                    .view
-                    .as_mut()
-                    .map(|v| v.selection.take().is_some())
-                    .unwrap_or(false);
-                if !had_sel {
-                    self.screen = Screen::FileList;
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if key.code == KeyCode::Esc
+                    && self
+                        .view
+                        .as_mut()
+                        .is_some_and(|v| v.selection.take().is_some())
+                {
+                    return None;
+                }
+                self.screen = Screen::FileList;
+                if self.code.active {
+                    self.sync_preview();
                 }
             }
-            KeyCode::Char('q') => self.screen = Screen::FileList,
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
             KeyCode::Char('d') if ctrl => self.move_cursor(page),
@@ -966,7 +1107,7 @@ impl App {
             KeyCode::Char('a') => self.annotate_selection(),
             KeyCode::Char('A') => {
                 if let Some(v) = &self.view {
-                    let path = self.session.files[v.file_idx].path.clone();
+                    let path = self.files()[v.file_idx].path.clone();
                     self.open_editor(
                         EditTarget::New {
                             path,
@@ -1029,6 +1170,9 @@ impl App {
     fn jump_change(&mut self, forward: bool) {
         let height = self.viewport.0 as usize;
         let Some(v) = self.view.as_mut() else { return };
+        if v.rows.is_empty() {
+            return;
+        }
         // Jump to the start of the next/previous change block.
         let is_change = |i: usize| row_is_change(&v.diff, &v.rows[i]);
         let n = v.rows.len();
@@ -1083,7 +1227,7 @@ impl App {
         }
         // Otherwise an annotation whose range covers the cursor line.
         let loc = rows::row_location(&v.diff, v.rows.get(v.cursor)?, self.side);
-        let path = &self.session.files[v.file_idx].path;
+        let path = &self.files()[v.file_idx].path;
         self.store
             .for_file(path)
             .find_map(|a| match (&a.anchor, &loc) {
@@ -1105,7 +1249,7 @@ impl App {
             None => (v.cursor, v.cursor),
         };
         let mut idxs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-        for r in &v.rows[a..=b] {
+        for r in v.rows.get(a..=b).ok_or("nothing to annotate here")? {
             match r {
                 Row::Line(i) => idxs.push((Some(*i), Some(*i))),
                 Row::Pair(o, n) => idxs.push((*o, *n)),
@@ -1152,12 +1296,7 @@ impl App {
         let (Some(&start), Some(&end)) = (nums.iter().min(), nums.iter().max()) else {
             return Err("nothing to annotate here".into());
         };
-        Ok((
-            self.session.files[v.file_idx].path.clone(),
-            side,
-            start,
-            end,
-        ))
+        Ok((self.files()[v.file_idx].path.clone(), side, start, end))
     }
 
     fn annotate_selection(&mut self) {
@@ -1216,6 +1355,9 @@ impl App {
     }
 
     fn save_editor(&mut self) {
+        if !self.check_checkout() {
+            return; // Keep unsaved text in the editor until the checkout is restored.
+        }
         let Some(Overlay::Editor { area, target, .. }) = self.overlay.take() else {
             return;
         };
@@ -1241,8 +1383,10 @@ impl App {
             }
         };
         self.save_store();
-        if self.view.is_some() && self.screen == Screen::FileDiff {
-            let keep = new_id.map(Anchorage::Ann);
+        if self.view.is_some() {
+            let keep = new_id
+                .filter(|_| self.screen == Screen::FileDiff)
+                .map(Anchorage::Ann);
             self.rebuild_rows(keep);
         }
     }
@@ -1275,6 +1419,7 @@ impl App {
         let ordered: Vec<(String, u64)> = self
             .ordered_annotations()
             .iter()
+            .filter(|a| crate::session::in_scope(&a.path, &self.session.scopes))
             .map(|a| (a.path.clone(), a.id))
             .collect();
         if ordered.is_empty() {
@@ -1299,18 +1444,50 @@ impl App {
 
     pub fn goto_annotation(&mut self, path: &str, id: u64) {
         if path.is_empty() {
+            if self.screen != Screen::AnnotationList {
+                self.ann_return = self.screen;
+            }
             self.screen = Screen::AnnotationList;
             if let Some(p) = self.ordered_annotations().iter().position(|a| a.id == id) {
                 self.ann_cursor = p;
             }
             return;
         }
-        let Some(idx) = self.session.find(path) else {
-            self.set_message(format!("{path} is no longer changed"));
+        if !crate::session::in_scope(path, &self.session.scopes) {
+            self.set_message("outside current path scope");
+            return;
+        }
+        if self.code.active
+            && self.session.find(path).is_some()
+            && (self.file_index(path).is_none()
+                || matches!(
+                    self.store.get(id).map(|a| &a.anchor),
+                    Some(Anchor::Line {
+                        side: Side::Old,
+                        ..
+                    })
+                ))
+            && let Err(e) = self.switch_view()
+        {
+            self.set_message(e.to_string());
+            return;
+        }
+        if !self.code.active
+            && self.session.find(path).is_none()
+            && let Err(e) = self.enter_code(None)
+        {
+            self.set_message(e.to_string());
+            return;
+        }
+        let Some(idx) = self.file_index(path) else {
+            self.set_message(format!("{path} is unavailable in this view"));
             return;
         };
         if self.view.as_ref().map(|v| v.file_idx) != Some(idx) || self.screen != Screen::FileDiff {
             self.open_file(idx);
+            if self.view.is_none() {
+                return;
+            }
             self.sync_list_cursor(idx);
         }
         self.rebuild_rows(Some(Anchorage::Ann(id)));
@@ -1331,10 +1508,15 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.screen = if self.view.is_some() {
-                    Screen::FileDiff
+                    self.ann_return
                 } else {
                     Screen::FileList
                 };
+            }
+            KeyCode::Char('o') if !self.session.scopes.is_empty() => {
+                self.scoped_annotations = !self.scoped_annotations;
+                self.ann_cursor = 0;
+                self.ann_selected.clear();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.ann_cursor = (self.ann_cursor + 1).min(items.len().saturating_sub(1));
@@ -1402,7 +1584,7 @@ impl App {
     }
 
     pub fn draft_ids(&self) -> Vec<u64> {
-        self.ordered_annotations()
+        feedback::ordered(&self.session, &self.store)
             .iter()
             .filter(|a| a.state == AnnState::Draft)
             .map(|a| a.id)
@@ -1410,15 +1592,15 @@ impl App {
     }
 
     pub fn feedback_for(&self, ids: &[u64]) -> String {
-        let anns: Vec<&Annotation> = self
-            .ordered_annotations()
+        let anns: Vec<&Annotation> = feedback::ordered(&self.session, &self.store)
             .into_iter()
             .filter(|a| ids.contains(&a.id))
             .collect();
-        feedback::render(
-            &self.session.label,
+        feedback::render_review(
+            &self.session,
             &anns,
             self.cfg.feedback_template.as_deref(),
+            false,
         )
     }
 

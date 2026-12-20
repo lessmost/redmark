@@ -30,7 +30,12 @@ impl Categorizer {
     }
 
     /// Mark paths with `linguist-generated` set in `.gitattributes`.
-    pub fn load_generated_attrs(&mut self, git: &Git, paths: &[&str]) {
+    pub fn load_generated_attrs(
+        &mut self,
+        git: &Git,
+        right: &crate::target::Right,
+        paths: &[&str],
+    ) {
         self.generated.clear();
         if paths.is_empty() {
             return;
@@ -40,10 +45,14 @@ impl Categorizer {
             input.extend_from_slice(p.as_bytes());
             input.push(0);
         }
-        let Ok(out) = git.raw_stdin(
-            &["check-attr", "-z", "--stdin", "linguist-generated"],
-            &input,
-        ) else {
+        let mut args = vec!["check-attr", "-z", "--stdin"];
+        let source;
+        if let crate::target::Right::Rev(rev) = right {
+            source = format!("--source={rev}");
+            args.push(&source);
+        }
+        args.push("linguist-generated");
+        let Ok(out) = git.raw_stdin(&args, &input) else {
             return;
         };
         let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();

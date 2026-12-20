@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
+    Unchanged,
     Added,
     Modified,
     Deleted,
@@ -16,6 +17,7 @@ pub enum Status {
 impl Status {
     pub fn letter(self) -> char {
         match self {
+            Status::Unchanged => ' ',
             Status::Added => 'A',
             Status::Modified => 'M',
             Status::Deleted => 'D',
@@ -35,6 +37,8 @@ pub struct FileChange {
     pub removed: u32,
     pub binary: bool,
     pub untracked: bool,
+    /// Git tree modes on the old and new sides of this patch.
+    pub modes: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -77,6 +81,10 @@ pub struct FileDiff {
     pub lines: Vec<DiffLine>,
     pub binary: bool,
     pub too_large: bool,
+    /// Raw source length, before line splitting and CRLF normalization.
+    pub source_bytes: Option<usize>,
+    /// Content shown in Code View, or the two-sided patch in Diff View.
+    pub fingerprint: Option<String>,
 }
 
 impl FileDiff {

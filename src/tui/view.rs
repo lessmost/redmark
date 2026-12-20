@@ -56,6 +56,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.viewport = (chunks[1].height, area.width);
     draw_header(f, app, chunks[0]);
     match app.screen {
+        Screen::FileList | Screen::FileDiff
+            if app.code.active && app.sidebar_on() && area.width >= 80 =>
+        {
+            let cols = RLayout::horizontal([
+                Constraint::Length((area.width / 4).clamp(26, 48)),
+                Constraint::Min(1),
+            ])
+            .split(chunks[1]);
+            draw_file_list(f, app, cols[0], false);
+            draw_diff(f, app, cols[1]);
+        }
         Screen::FileList => draw_file_list(f, app, chunks[1], true),
         Screen::FileDiff => {
             if app.sidebar_on() && area.width >= 80 {
@@ -73,6 +84,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::AnnotationList => draw_ann_list(f, app, chunks[1]),
     }
     draw_status(f, app, chunks[2]);
+    super::search::draw(app, f, area);
     draw_overlay(f, app, area);
 }
 
@@ -88,11 +100,38 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw(" "),
         Span::styled(
-            app.session.label.clone(),
+            if app.code.active {
+                let name = app
+                    .session
+                    .identity
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| app.session.identity.strip_prefix("refs/remotes/"))
+                    .unwrap_or(&app.session.identity);
+                let version = match &app.session.resolved.right {
+                    crate::target::Right::Worktree => "working tree",
+                    crate::target::Right::Rev(sha) => &sha[..sha.len().min(8)],
+                };
+                format!("Code · {name} · {version}")
+            } else {
+                app.session.label.clone()
+            },
             Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
         ),
     ];
-    if app.screen == Screen::FileDiff
+    if app.code.active && app.screen != Screen::AnnotationList {
+        if let Some(v) = &app.view {
+            spans.push(Span::styled(
+                format!("  │  {}", app.files()[v.file_idx].path),
+                Style::default().fg(t.info),
+            ));
+        }
+        if !app.session.scopes.is_empty() {
+            spans.push(Span::styled(
+                format!("  [{}]", app.session.scopes.join(", ")),
+                Style::default().fg(t.dim),
+            ));
+        }
+    } else if app.screen == Screen::FileDiff
         && let Some(v) = &app.view
     {
         let file = &app.session.files[v.file_idx];
@@ -118,7 +157,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.screen == Screen::AnnotationList {
         spans.push(Span::styled(
-            "  │  Annotations",
+            if app.session.scopes.is_empty() {
+                "  │  Annotations"
+            } else if app.scoped_annotations {
+                "  │  In scope · o all"
+            } else {
+                "  │  All annotations · o scope"
+            },
             Style::default().fg(t.gutter),
         ));
     }
@@ -130,7 +175,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let total = app.session.files.len();
+    let total = app.files().len();
     let hidden = app.hidden_count();
     let mut left = vec![Span::styled(
         format!(
@@ -144,14 +189,45 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         ),
         Style::default().fg(t.status_fg).bg(t.status_bg),
     )];
-    let drafts = app.draft_ids().len();
+    let drafts = app
+        .store
+        .data
+        .annotations
+        .iter()
+        .filter(|a| a.state == AnnState::Draft)
+        .count();
     if drafts > 0 {
         left.push(Span::styled(
             format!(" {drafts} draft "),
             Style::default().fg(t.badge_draft_fg).bg(t.badge_draft_bg),
         ));
     }
-    if app.screen == Screen::FileDiff {
+    if app.code.active && app.screen != Screen::AnnotationList {
+        let focus = if app.screen == Screen::FileList {
+            "Tree · Enter read"
+        } else {
+            "Source · Esc tree"
+        };
+        left.push(Span::styled(
+            format!(" {focus} · Tab diff · ^P open "),
+            Style::default().fg(t.gutter),
+        ));
+        if let Some(v) = &app.view {
+            let line = v.rows.get(v.cursor).and_then(|r| match r {
+                Row::Line(i) => v.diff.lines[*i].new_no,
+                _ => None,
+            });
+            if let Some(n) = line {
+                left.push(Span::raw(format!(" {n}/{} ", v.diff.lines.len())));
+            }
+            if v.selection.is_some() {
+                left.push(Span::styled(
+                    " VISUAL ",
+                    Style::default().bg(t.info).fg(t.accent_fg),
+                ));
+            }
+        }
+    } else if app.screen == Screen::FileDiff {
         let mode = format!(
             " {} · {}{}{}{}{} ",
             match app.effective_layout() {
@@ -230,8 +306,10 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     if rows.is_empty() {
-        let msg = if app.session.files.is_empty() {
-            format!("No changes in {}", app.session.label)
+        let msg = if app.code.active {
+            "No files in this view · f filters".to_owned()
+        } else if app.session.files.is_empty() {
+            format!("No changes in {} · Tab to browse code", app.session.label)
         } else {
             "All files are hidden by the filter (f to change)".into()
         };
@@ -240,7 +318,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
     }
     let height = inner.height as usize;
     let current_file = app.view.as_ref().map(|v| v.file_idx);
-    let cursor = if full || current_file.is_none() {
+    let cursor = if full || app.code.active || current_file.is_none() {
         app.list_cursor
     } else {
         rows.iter()
@@ -254,11 +332,25 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
         let selected = ri == cursor;
         let line = match row {
             ListRow::Dir(name, depth) => Line::from(Span::styled(
-                format!("{}{}/", "  ".repeat(*depth), name),
+                if app.code.active {
+                    let glyph = if app.code.collapsed.contains(name) {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    format!(
+                        "{}{} {}/",
+                        "  ".repeat(*depth),
+                        glyph,
+                        name.rsplit('/').next().unwrap_or(name)
+                    )
+                } else {
+                    format!("{}{}/", "  ".repeat(*depth), name)
+                },
                 Style::default().fg(t.dir),
             )),
             ListRow::File(i, depth) => {
-                let fc = &app.session.files[*i];
+                let fc = &app.files()[*i];
                 let viewed = app.is_viewed(&fc.path);
                 let status_color = match fc.status.letter() {
                     'A' => t.added,
@@ -290,7 +382,7 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
                         },
                     ),
                 ];
-                if full {
+                if full && !app.code.active {
                     if let Some(old) = &fc.old_path {
                         spans.push(Span::styled(
                             format!(" ← {old}"),
@@ -333,26 +425,52 @@ fn draw_file_list(f: &mut Frame, app: &mut App, area: Rect, full: bool) {
     f.render_widget(Paragraph::new(lines).style(t.base_style()), inner);
 }
 
-fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_diff(f: &mut Frame, app: &mut App, mut area: Rect) {
     let t = &app.theme;
-    let height = area.height as usize;
     let layout = app.effective_layout();
     let side_pref = app.side;
     let hs = app.hscroll;
     let wrap = app.wrap;
+    let Some(idx) = app.view.as_ref().map(|v| v.file_idx) else {
+        return;
+    };
+    let path = app.files()[idx].path.clone();
     let Some(v) = app.view.as_mut() else { return };
-    if v.diff.binary || v.diff.too_large {
-        let fc = &app.session.files[v.file_idx];
-        let msg = if v.diff.binary {
-            format!("Binary file changed ({})", fc.path)
+    // Keep the notice outside the selectable rows. With only one row of space,
+    // give an existing annotation's cursor priority over the notice.
+    if (v.diff.binary || v.diff.too_large) && (v.rows.is_empty() || area.height > 1) {
+        let msg = if app.code.active {
+            let kind = if v.diff.binary {
+                "Binary file"
+            } else {
+                "File too large to display"
+            };
+            let size = app
+                .code
+                .size
+                .map(|n| format!(" · {n} bytes"))
+                .unwrap_or_default();
+            format!("{kind} · {path}{size}")
+        } else if v.diff.binary {
+            format!("Binary file changed ({path})")
         } else {
             "File too large to display".into()
         };
-        f.render_widget(Paragraph::new(msg).style(t.base_style().fg(t.dim)), area);
-        return;
+        let [notice, body] =
+            RLayout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        f.render_widget(Paragraph::new(msg).style(t.base_style().fg(t.dim)), notice);
+        if v.rows.is_empty() {
+            return;
+        }
+        area = body;
+        if app.screen == Screen::FileDiff {
+            app.viewport.0 = area.height;
+        }
     }
     if v.rows.is_empty() {
-        let msg = if v.diff.lines.is_empty() {
+        let msg = if app.code.active {
+            "Empty file"
+        } else if v.diff.lines.is_empty() {
             "No content changes (rename or mode change only)"
         } else {
             ""
@@ -360,20 +478,24 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(msg).style(t.base_style().fg(t.dim)), area);
         return;
     }
+    let height = area.height as usize;
     crate::tui::app::ensure_visible(&mut v.scroll, v.cursor, height);
     // Don't leave blank space below the last row.
     v.scroll = v.scroll.min(v.rows.len().saturating_sub(height));
-    let max_no = v
-        .diff
-        .lines
-        .iter()
-        .filter_map(|l| l.old_no.max(l.new_no))
-        .max()
-        .unwrap_or(1);
+    let max_no = if app.code.active {
+        v.diff.lines.len() as u32
+    } else {
+        v.diff
+            .lines
+            .iter()
+            .filter_map(|l| l.old_no.max(l.new_no))
+            .max()
+            .unwrap_or(1)
+    };
     let numw = max_no.to_string().len().max(3);
     let sel = v.selection.map(|s| (s.min(v.cursor), s.max(v.cursor)));
     let split = layout == Layout::Split && v.diff.has_side(Side::Old) && v.diff.has_side(Side::New);
-    let path = app.session.files[v.file_idx].path.clone();
+
     let marks = live_marks(&app.store, &app.outdated, &path);
     let mut lines: Vec<Line> = Vec::with_capacity(height);
     for ri in v.scroll..(v.scroll + height).min(v.rows.len()) {
@@ -419,6 +541,13 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     numw,
                     mark,
                     &marks,
+                    app.code.active.then_some(
+                        app.code
+                            .files
+                            .get(idx)
+                            .is_some_and(|f| f.status == crate::model::Status::Added)
+                            || l.new_no.is_some_and(|n| app.code.markers.contains(&n)),
+                    ),
                     v.hl.colors.get(i),
                     v.words.get(i),
                     hs,
@@ -512,6 +641,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                         numw,
                         mark,
                         &marks,
+                        None,
                         v.hl.colors.get(&i),
                         v.words.get(&i),
                         hs,
@@ -759,30 +889,54 @@ fn push_inline_row(
     numw: usize,
     mark: RowMark,
     marks: &std::collections::HashSet<(Side, u32)>,
+    source_changed: Option<bool>,
     colors: Option<&LineColors>,
     words: Option<&Vec<std::ops::Range<usize>>>,
     hs: usize,
     wrap: bool,
     total_w: usize,
 ) {
+    let gutter = || {
+        if let Some(changed) = source_changed {
+            let n = l.new_no.unwrap_or(0);
+            let (glyph, color) = if changed {
+                ("▎", t.added)
+            } else {
+                (" ", t.gutter)
+            };
+            vec![
+                Span::styled(
+                    format!("{n:>numw$} "),
+                    mark.style(t, Style::default().fg(t.gutter)),
+                ),
+                Span::styled(glyph, mark.style(t, Style::default().fg(color))),
+            ]
+        } else {
+            gutter_inline(t, l, numw, mark)
+        }
+    };
     if !wrap {
-        let mut spans = gutter_inline(t, l, numw, mark);
+        let mut spans = gutter();
         spans.push(ann_marker(t, marks, l));
         spans.extend(skip_cols(code_spans_inner(t, l, colors, words, true), hs));
         lines.push(Line::from(spans));
         return;
     }
-    let gutter_w = numw * 2 + 4;
+    let gutter_w = if source_changed.is_some() {
+        numw + 3
+    } else {
+        numw * 2 + 4
+    };
     let body_w = total_w.saturating_sub(gutter_w).max(1);
     let bg = line_bg(t, l.kind);
     let chunks = wrap_spans(code_spans_inner(t, l, colors, words, false), body_w, bg);
     let cont_gutter = Span::styled(
-        format!("{:>w$} ", "", w = numw * 2 + 3),
+        format!("{:>w$} ", "", w = gutter_w - 1),
         mark.diff_style(t, l.kind, Style::default().fg(t.gutter)),
     );
     for (k, chunk) in chunks.into_iter().enumerate() {
         let mut spans = if k == 0 {
-            let mut g = gutter_inline(t, l, numw, mark);
+            let mut g = gutter();
             g.push(ann_marker(t, marks, l));
             g
         } else {
@@ -986,7 +1140,11 @@ fn draw_ann_list(f: &mut Frame, app: &mut App, area: Rect) {
         };
         if last_path != Some(heading) {
             lines.push(Line::from(Span::styled(
-                heading.to_string(),
+                if !crate::session::in_scope(&a.path, &app.session.scopes) {
+                    format!("{heading} · outside scope")
+                } else {
+                    heading.to_string()
+                },
                 Style::default().fg(t.dir).add_modifier(Modifier::BOLD),
             )));
             last_path = Some(heading);
@@ -1258,6 +1416,11 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 const HELP: &[&str] = &[
+    "  Tab      Diff ↔ Code           ^P    Quick Open · path:line",
+    "  /        file search           ^F    project search · ^R regex",
+    "  *        word search           :     jump to line",
+    "  ^O       back                  Alt-→ forward",
+    "  Code     h/l collapse/expand   b     tree · Enter read · Esc tree",
     "  File list                      File diff",
     "  j/k      move                  j/k ^d/^u g/G  move",
     "  Enter    open file             ]/[   next / prev file",
@@ -1280,4 +1443,4 @@ const HELP: &[&str] = &[
 ];
 
 const HELP_REX: &[&str] =
-    &["  p / P    send current / all Draft to agent (paste) · ^p send + submit"];
+    &["  p / P    send current / all Draft to agent (paste) · ^s send + submit"];

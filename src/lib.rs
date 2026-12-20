@@ -11,6 +11,7 @@ pub mod patch;
 pub mod rex;
 pub mod runner;
 pub mod session;
+pub mod source;
 pub mod target;
 pub mod tui;
 pub mod watch;
